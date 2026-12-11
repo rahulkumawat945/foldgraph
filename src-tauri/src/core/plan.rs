@@ -1,0 +1,799 @@
+//! Operation model and plan building.
+//!
+//! A plan resolves every operation against an open root, validates names,
+//! detects conflicts, fingerprints the affected directories, and expires after
+//! five minutes. Applying a plan revalidates all of that first; this module
+//! only builds and describes the plan.
+//!
+//! Everything here is Tauri-free so the rules can be exercised on temp trees.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::names::{self, Platform};
+use super::path_safety::{PathSafetyError, RootDir};
+
+/// How long a plan stays valid.
+pub const PLAN_TTL_SECONDS: i64 = 300;
+
+/// One user/agent operation. Paths are whatever the caller sent; a plan
+/// normalizes them to absolute paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Operation {
+    #[serde(rename_all = "camelCase")]
+    Move {
+        source: String,
+        destination_dir: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Copy {
+        source: String,
+        destination_dir: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Rename { path: String, new_name: String },
+    #[serde(rename_all = "camelCase")]
+    Mkdir { parent_dir: String, name: String },
+    #[serde(rename_all = "camelCase")]
+    Trash { path: String },
+}
+
+impl Operation {
+    /// Stable lowercase name used in progress events and the journal.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Move { .. } => "move",
+            Self::Copy { .. } => "copy",
+            Self::Rename { .. } => "rename",
+            Self::Mkdir { .. } => "mkdir",
+            Self::Trash { .. } => "trash",
+        }
+    }
+
+    /// The path the operation names first (empty for `mkdir`).
+    pub fn source_text(&self) -> Option<&str> {
+        match self {
+            Self::Move { source, .. } | Self::Copy { source, .. } => Some(source),
+            Self::Rename { path, .. } | Self::Trash { path } => Some(path),
+            Self::Mkdir { .. } => None,
+        }
+    }
+}
+
+/// A conflict on one planned step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Conflict {
+    /// The destination already exists.
+    Exists,
+    /// The rename changes only the case of the name.
+    CaseOnly,
+    /// The move crosses a volume boundary.
+    CrossVolume,
+    /// The name is not legal on this platform.
+    InvalidName,
+}
+
+impl Conflict {
+    fn priority(self) -> u8 {
+        match self {
+            Self::InvalidName => 4,
+            Self::Exists => 3,
+            Self::CaseOnly => 2,
+            Self::CrossVolume => 1,
+        }
+    }
+
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Exists | Self::InvalidName)
+    }
+}
+
+fn merge_conflict(current: Option<Conflict>, next: Conflict) -> Option<Conflict> {
+    match current {
+        Some(existing) if existing.priority() >= next.priority() => Some(existing),
+        _ => Some(next),
+    }
+}
+
+/// One planned step as the renderer/agent sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedStep {
+    pub operation: Operation,
+    /// Absolute resolved source path, empty for `mkdir`.
+    pub source: String,
+    /// Absolute resolved destination path, empty for `trash`.
+    pub destination: String,
+    pub conflict: Option<Conflict>,
+    pub warning: Option<String>,
+}
+
+/// The plan returned by `plan_ops`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationPlan {
+    pub plan_id: String,
+    pub root_id: String,
+    pub steps: Vec<PlannedStep>,
+    pub warnings: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// One per-item failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepError {
+    /// 0-based index into the plan's steps.
+    pub index: u32,
+    pub source: String,
+    pub destination: String,
+    pub error: String,
+}
+
+/// Result of applying a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyResult {
+    pub completed: u32,
+    pub failed: u32,
+    pub undo_token: Option<String>,
+    pub errors: Vec<StepError>,
+}
+
+/// A plan problem that rejects the whole plan.
+#[derive(Debug)]
+pub enum PlanError {
+    /// No operations were supplied.
+    Empty,
+    Path(PathSafetyError),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    InvalidOperation(String),
+    FolderIntoItself {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "add at least one operation"),
+            Self::Path(error) => write!(formatter, "{error}"),
+            Self::Io { path, source } => {
+                write!(formatter, "cannot read {}: {source}", path.display())
+            }
+            Self::InvalidOperation(message) => formatter.write_str(message),
+            Self::FolderIntoItself {
+                source,
+                destination,
+            } => write!(
+                formatter,
+                "a folder cannot be moved into itself: {} → {}",
+                source.display(),
+                destination.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Path(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<PathSafetyError> for PlanError {
+    fn from(error: PathSafetyError) -> Self {
+        Self::Path(error)
+    }
+}
+
+/// How a step will be executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Move { cross_volume: bool },
+    Copy,
+    Rename { case_only: bool },
+    Mkdir,
+    Trash,
+}
+
+/// Internal normalized step used by apply/undo. Not serialized.
+#[derive(Debug, Clone)]
+pub struct PlanStep {
+    pub operation: Operation,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub strategy: Strategy,
+    pub conflict: Option<Conflict>,
+    pub warning: Option<String>,
+}
+
+impl PlanStep {
+    /// The conflict blocks apply until the caller re-plans.
+    pub fn is_blocked(&self) -> bool {
+        self.conflict.map(Conflict::is_blocking).unwrap_or(false)
+    }
+}
+
+/// A plan plus the resolved steps and tree fingerprints apply needs.
+#[derive(Debug)]
+pub struct StoredPlan {
+    pub plan: OperationPlan,
+    pub root_path: PathBuf,
+    pub steps: Vec<PlanStep>,
+    pub fingerprints: Vec<DirFingerprint>,
+}
+
+impl StoredPlan {
+    pub fn is_expired(&self, now: i64) -> bool {
+        now >= self.plan.expires_at
+    }
+
+    /// True when every affected directory is unchanged since planning.
+    pub fn tree_matches(&self) -> bool {
+        self.fingerprints.iter().all(|expected| {
+            fingerprint(&expected.dir)
+                .map(|current| current == *expected)
+                .unwrap_or(false)
+        })
+    }
+}
+
+/// A volume probe, injectable so the cross-volume strategy is testable.
+pub trait VolumeProbe {
+    fn is_cross_volume(&self, source: &Path, destination_dir: &Path) -> bool;
+}
+
+impl<F> VolumeProbe for F
+where
+    F: Fn(&Path, &Path) -> bool,
+{
+    fn is_cross_volume(&self, source: &Path, destination_dir: &Path) -> bool {
+        self(source, destination_dir)
+    }
+}
+
+/// Production probe: compare device ids on Unix and volume roots on Windows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemVolumeProbe;
+
+impl VolumeProbe for SystemVolumeProbe {
+    fn is_cross_volume(&self, source: &Path, destination_dir: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            match (fs::symlink_metadata(source), fs::metadata(destination_dir)) {
+                (Ok(source), Ok(destination)) => source.dev() != destination.dev(),
+                _ => false,
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            volume_root(source) != volume_root(destination_dir)
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (source, destination_dir);
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn volume_root(path: &Path) -> Option<std::ffi::OsString> {
+    use std::path::Component;
+
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_os_string()),
+        _ => None,
+    }
+}
+
+/// One entry in a directory fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFingerprint {
+    pub name: String,
+    pub kind: u8,
+    pub size: u64,
+    pub modified: Option<i128>,
+}
+
+/// A directory's sorted entry names, kinds, sizes, and mtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirFingerprint {
+    pub dir: PathBuf,
+    pub entries: Vec<EntryFingerprint>,
+}
+
+/// Build one directory's fingerprint. Fails when the directory cannot be read.
+pub fn fingerprint(dir: &Path) -> io::Result<DirFingerprint> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        let file_type = entry.file_type()?;
+        let kind = if file_type.is_symlink() {
+            2
+        } else if file_type.is_dir() {
+            0
+        } else if file_type.is_file() {
+            1
+        } else {
+            3
+        };
+        entries.push(EntryFingerprint {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            kind,
+            size: if file_type.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+            modified: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos() as i128),
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(DirFingerprint {
+        dir: dir.to_path_buf(),
+        entries,
+    })
+}
+
+/// Build a plan for `ops` inside `root`.
+pub fn plan_ops(
+    root: &RootDir,
+    root_id: &str,
+    ops: Vec<Operation>,
+    now: i64,
+    probe: &dyn VolumeProbe,
+) -> Result<StoredPlan, PlanError> {
+    plan_ops_with(root, root_id, ops, now, probe, Platform::current())
+}
+
+/// Like [`plan_ops`], with an explicit platform so every rule set is testable.
+pub fn plan_ops_with(
+    root: &RootDir,
+    root_id: &str,
+    ops: Vec<Operation>,
+    now: i64,
+    probe: &dyn VolumeProbe,
+    platform: Platform,
+) -> Result<StoredPlan, PlanError> {
+    if ops.is_empty() {
+        return Err(PlanError::Empty);
+    }
+
+    let mut steps = Vec::with_capacity(ops.len());
+    let mut warnings = Vec::new();
+    let mut seen_sources: HashSet<PathBuf> = HashSet::new();
+    let mut seen_copies: HashSet<(PathBuf, PathBuf)> = HashSet::new();
+    let mut seen_mkdirs: HashSet<PathBuf> = HashSet::new();
+    let mut planned_destinations: HashSet<PathBuf> = HashSet::new();
+
+    for operation in ops {
+        let step = normalize(root, operation, probe, platform)?;
+
+        // Deduplicate operations that would touch the same thing twice. The
+        // first one wins and the plan carries a warning.
+        let duplicate = match &step.strategy {
+            Strategy::Move { .. } | Strategy::Rename { .. } | Strategy::Trash => {
+                !seen_sources.insert(step.source.clone())
+            }
+            Strategy::Copy => !seen_copies.insert((step.source.clone(), step.destination.clone())),
+            Strategy::Mkdir => !seen_mkdirs.insert(step.destination.clone()),
+        };
+        if duplicate {
+            warnings.push(format!(
+                "duplicate operation skipped: {}",
+                step.display_path()
+            ));
+            continue;
+        }
+
+        let mut step = step;
+
+        // Two different operations cannot land on the same path.
+        if matches!(
+            step.strategy,
+            Strategy::Move { .. } | Strategy::Copy | Strategy::Rename { .. } | Strategy::Mkdir
+        ) && !step.destination.as_os_str().is_empty()
+            && !planned_destinations.insert(step.destination.clone())
+        {
+            step.conflict = merge_conflict(step.conflict, Conflict::Exists);
+            step.warning = Some("another step in this plan already targets this path".to_owned());
+        }
+
+        if (matches!(step.strategy, Strategy::Copy)
+            || matches!(step.strategy, Strategy::Move { .. }))
+            && is_real_directory(&step.source)
+            && step.destination.starts_with(&step.source)
+        {
+            return Err(PlanError::FolderIntoItself {
+                source: step.source.clone(),
+                destination: step.destination.clone(),
+            });
+        }
+
+        steps.push(step);
+    }
+
+    if steps.is_empty() {
+        return Err(PlanError::Empty);
+    }
+
+    let mut affected: Vec<PathBuf> = steps
+        .iter()
+        .flat_map(|step| step.affected_dirs())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    affected.sort();
+
+    let mut fingerprints = Vec::with_capacity(affected.len());
+    for dir in affected {
+        fingerprints.push(fingerprint(&dir).map_err(|source| PlanError::Io {
+            path: dir.clone(),
+            source,
+        })?);
+    }
+
+    let planned_steps = steps
+        .iter()
+        .map(|step| PlannedStep {
+            operation: step.operation.clone(),
+            source: display(&step.source),
+            destination: display(&step.destination),
+            conflict: step.conflict,
+            warning: step.warning.clone(),
+        })
+        .collect();
+
+    let plan = OperationPlan {
+        plan_id: Uuid::new_v4().to_string(),
+        root_id: root_id.to_owned(),
+        steps: planned_steps,
+        warnings,
+        created_at: now,
+        expires_at: now.saturating_add(PLAN_TTL_SECONDS),
+    };
+
+    Ok(StoredPlan {
+        plan,
+        root_path: root.canonical().to_path_buf(),
+        steps,
+        fingerprints,
+    })
+}
+
+impl PlanStep {
+    fn display_path(&self) -> String {
+        if !self.source.as_os_str().is_empty() {
+            display(&self.source)
+        } else {
+            display(&self.destination)
+        }
+    }
+
+    fn affected_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(2);
+        if !self.source.as_os_str().is_empty() {
+            if let Some(parent) = self.source.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        if !self.destination.as_os_str().is_empty() {
+            if let Some(parent) = self.destination.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs
+    }
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Resolve one operation into an internal step.
+fn normalize(
+    root: &RootDir,
+    operation: Operation,
+    probe: &dyn VolumeProbe,
+    platform: Platform,
+) -> Result<PlanStep, PlanError> {
+    match operation {
+        Operation::Move {
+            source,
+            destination_dir,
+        } => {
+            let source = existing_source(root, &source)?;
+            let destination_dir = existing_directory(root, &destination_dir)?;
+            let name = source_name(&source)?;
+            let destination = destination_dir.join(&name);
+            let mut step = PlanStep {
+                operation: Operation::Move {
+                    source: display(&source),
+                    destination_dir: display(&destination_dir),
+                },
+                source,
+                destination,
+                strategy: Strategy::Move {
+                    cross_volume: false,
+                },
+                conflict: None,
+                warning: None,
+            };
+            let check = names::validate_name(&name, platform);
+            apply_name_check(&mut step, check);
+            if !step.is_blocked() {
+                if let Some(conflict) = destination_conflict(&step)? {
+                    step.conflict = merge_conflict(step.conflict, conflict);
+                }
+            }
+            let cross_volume =
+                probe.is_cross_volume(&step.source, &destination_dir) && !step.is_blocked();
+            if cross_volume {
+                step.strategy = Strategy::Move { cross_volume: true };
+                step.conflict = merge_conflict(step.conflict, Conflict::CrossVolume);
+                step.warning = Some(
+                    "moves across volumes by copying, verifying, then trashing the source"
+                        .to_owned(),
+                );
+            }
+            Ok(step)
+        }
+        Operation::Copy {
+            source,
+            destination_dir,
+        } => {
+            let source = existing_source(root, &source)?;
+            let destination_dir = existing_directory(root, &destination_dir)?;
+            let name = source_name(&source)?;
+            let destination = destination_dir.join(&name);
+            let mut step = PlanStep {
+                operation: Operation::Copy {
+                    source: display(&source),
+                    destination_dir: display(&destination_dir),
+                },
+                source,
+                destination,
+                strategy: Strategy::Copy,
+                conflict: None,
+                warning: None,
+            };
+            let check = names::validate_name(&name, platform);
+            apply_name_check(&mut step, check);
+            if !step.is_blocked() {
+                if let Some(conflict) = destination_conflict(&step)? {
+                    step.conflict = merge_conflict(step.conflict, conflict);
+                }
+            }
+            Ok(step)
+        }
+        Operation::Rename { path, new_name } => {
+            let source = existing_source(root, &path)?;
+            let parent = source
+                .parent()
+                .ok_or_else(|| {
+                    PlanError::InvalidOperation(format!(
+                        "cannot rename the root itself: {}",
+                        source.display()
+                    ))
+                })?
+                .to_path_buf();
+            let old_name = source_name(&source)?;
+            let destination = parent.join(&new_name);
+            let mut step = PlanStep {
+                operation: Operation::Rename {
+                    path: display(&source),
+                    new_name: new_name.clone(),
+                },
+                source,
+                destination,
+                strategy: Strategy::Rename { case_only: false },
+                conflict: None,
+                warning: None,
+            };
+
+            let check = names::validate_name(&new_name, platform);
+            apply_name_check(&mut step, check);
+            if new_name == old_name {
+                step.conflict = merge_conflict(step.conflict, Conflict::InvalidName);
+                step.warning = Some("the new name is the same as the current name".to_owned());
+            }
+
+            if !step.is_blocked() {
+                let target_exists = fs::symlink_metadata(&step.destination).is_ok();
+                if target_exists {
+                    if same_file(&step.source, &step.destination) {
+                        step.strategy = Strategy::Rename { case_only: true };
+                        step.conflict = merge_conflict(step.conflict, Conflict::CaseOnly);
+                        step.warning = Some("renamed through a temporary name first".to_owned());
+                    } else {
+                        step.conflict = merge_conflict(step.conflict, Conflict::Exists);
+                    }
+                } else {
+                    let matches = case_matches(&parent, &new_name)?;
+                    let other = matches.iter().any(|candidate| candidate != &step.source);
+                    let source_match = matches.iter().any(|candidate| candidate == &step.source);
+                    if other {
+                        step.conflict = merge_conflict(step.conflict, Conflict::Exists);
+                    } else if source_match {
+                        step.strategy = Strategy::Rename { case_only: true };
+                        step.conflict = merge_conflict(step.conflict, Conflict::CaseOnly);
+                        step.warning = Some("renamed through a temporary name first".to_owned());
+                    }
+                }
+            }
+            Ok(step)
+        }
+        Operation::Mkdir { parent_dir, name } => {
+            let parent = existing_directory(root, &parent_dir)?;
+            let destination = parent.join(&name);
+            let mut step = PlanStep {
+                operation: Operation::Mkdir {
+                    parent_dir: display(&parent),
+                    name: name.clone(),
+                },
+                source: PathBuf::new(),
+                destination,
+                strategy: Strategy::Mkdir,
+                conflict: None,
+                warning: None,
+            };
+            let check = names::validate_name(&name, platform);
+            apply_name_check(&mut step, check);
+            if !step.is_blocked()
+                && (fs::symlink_metadata(&step.destination).is_ok()
+                    || !case_matches(&parent, &name)?.is_empty())
+            {
+                step.conflict = merge_conflict(step.conflict, Conflict::Exists);
+            }
+            Ok(step)
+        }
+        Operation::Trash { path } => {
+            let source = existing_source(root, &path)?;
+            Ok(PlanStep {
+                operation: Operation::Trash {
+                    path: display(&source),
+                },
+                source,
+                destination: PathBuf::new(),
+                strategy: Strategy::Trash,
+                conflict: None,
+                warning: None,
+            })
+        }
+    }
+}
+
+fn apply_name_check(step: &mut PlanStep, check: names::NameCheck) {
+    if let Some(error) = check.error {
+        step.conflict = merge_conflict(step.conflict, Conflict::InvalidName);
+        step.warning = Some(error);
+    } else if let Some(warning) = check.warning {
+        step.warning = Some(warning);
+    }
+}
+
+/// Conflict for a move/copy destination: exact or case-insensitive collision.
+fn destination_conflict(step: &PlanStep) -> Result<Option<Conflict>, PlanError> {
+    if fs::symlink_metadata(&step.destination).is_ok() {
+        return Ok(Some(Conflict::Exists));
+    }
+
+    let name = step
+        .destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = step
+        .destination
+        .parent()
+        .ok_or_else(|| PlanError::InvalidOperation("destination has no parent".to_owned()))?;
+    if !case_matches(parent, &name)?.is_empty() {
+        return Ok(Some(Conflict::Exists));
+    }
+    Ok(None)
+}
+
+fn case_matches(dir: &Path, name: &str) -> Result<Vec<PathBuf>, PlanError> {
+    let target = name.to_lowercase();
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|source| PlanError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PlanError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if entry_name.to_lowercase() == target {
+            matches.push(entry.path());
+        }
+    }
+    Ok(matches)
+}
+
+pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
+            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(left), fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+fn existing_source(root: &RootDir, raw: &str) -> Result<PathBuf, PlanError> {
+    let resolved = root.resolve_leaf(Path::new(raw))?;
+    match fs::symlink_metadata(&resolved) {
+        Ok(_) => Ok(resolved),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(
+            PlanError::InvalidOperation(format!("source does not exist: {}", resolved.display())),
+        ),
+        Err(source) => Err(PlanError::Io {
+            path: resolved,
+            source,
+        }),
+    }
+}
+
+fn existing_directory(root: &RootDir, raw: &str) -> Result<PathBuf, PlanError> {
+    let resolved = root.resolve_existing(Path::new(raw))?;
+    if !resolved.is_dir() {
+        return Err(PlanError::InvalidOperation(format!(
+            "not a folder: {}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn source_name(path: &Path) -> Result<String, PlanError> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| PlanError::InvalidOperation(format!("path has no name: {}", path.display())))
+}
+
+fn display(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
