@@ -1,5 +1,10 @@
 # FoldGraph
 
+> **Rewrite in progress.** The app is moving from Electron/React to **Tauri 2 + Rust + vanilla
+> JavaScript**. The new source of truth is `docs/design/PROMPT.md`; the decision is recorded in
+> `docs/decisions/0002-tauri-rewrite.md`. The Electron implementation is preserved at the
+> `electron-final` tag and is no longer the delivery target.
+
 A cross-platform desktop app that turns a folder into an interactive directory graph. Open a
 folder, see its hierarchy as foldable directory branches, and reorganize files directly on the
 canvas: drag to move, copy, rename, create folders, and send items to Trash.
