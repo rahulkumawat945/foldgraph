@@ -1,8 +1,9 @@
-import type { JSX } from 'react'
+import type { DragEvent, JSX } from 'react'
 import { Clock, Download, FileText, Folder, HardDrive, Monitor, RefreshCw } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { formatBytes } from '../lib/format'
 import { useGraphStore } from '../state/store'
+import { useOperationStore } from '../state/operations'
 
 const FAVORITE_ICONS: Record<string, LucideIcon> = {
   Desktop: Monitor,
@@ -23,6 +24,34 @@ export function Sidebar(): JSX.Element {
   const openPath = useGraphStore((state) => state.openPath)
   const refreshRecents = useGraphStore((state) => state.refreshRecents)
   const busy = useGraphStore((state) => state.busy)
+  const drag = useOperationStore((state) => state.drag)
+  const canDropOn = useOperationStore((state) => state.canDropOn)
+  const setDropTarget = useOperationStore((state) => state.setDropTarget)
+  const dropOnDirectory = useOperationStore((state) => state.dropOnDirectory)
+
+  const rootDragProps = (rowPath: string) => ({
+    onDragOver: (event: DragEvent<HTMLElement>) => {
+      if (root === null || rowPath !== root.path || !canDropOn(root.path)) return
+      event.preventDefault()
+      event.stopPropagation()
+      event.dataTransfer.dropEffect = event.altKey ? 'copy' : 'move'
+      setDropTarget({ path: root.path, kind: 'sidebar' })
+    },
+    onDragLeave: (event: DragEvent<HTMLElement>) => {
+      if (event.relatedTarget instanceof HTMLElement && event.currentTarget.contains(event.relatedTarget)) return
+      setDropTarget(null)
+    },
+    onDrop: (event: DragEvent<HTMLElement>) => {
+      if (root === null || rowPath !== root.path) return
+      event.preventDefault()
+      event.stopPropagation()
+      const copy = event.altKey
+      void dropOnDirectory(root.path, copy)
+    }
+  })
+
+  const isTarget = (rowPath: string): boolean =>
+    root !== null && rowPath === root.path && drag?.over?.kind === 'sidebar' && drag.over.path === root.path
 
   return (
     <nav className="sidebar" aria-label="Locations">
@@ -34,10 +63,11 @@ export function Sidebar(): JSX.Element {
             <button
               key={favorite.path}
               type="button"
-              className={`sidebar__row${root?.path === favorite.path ? ' sidebar__row--active' : ''}`}
+              className={`sidebar__row${root?.path === favorite.path ? ' sidebar__row--active' : ''}${isTarget(favorite.path) ? ' sidebar__row--drop-target' : ''}`}
               onClick={() => void openPath(favorite.path)}
               disabled={busy}
               title={favorite.path}
+              {...rootDragProps(favorite.path)}
             >
               <Icon className="sidebar__icon" size={16} strokeWidth={1.7} aria-hidden="true" />
               <span className="sidebar__label">{favorite.label}</span>
@@ -68,17 +98,22 @@ export function Sidebar(): JSX.Element {
           <button
             key={recent.path}
             type="button"
-            className={`sidebar__row${root?.path === recent.path ? ' sidebar__row--active' : ''}`}
+            className={`sidebar__row${root?.path === recent.path ? ' sidebar__row--active' : ''}${isTarget(recent.path) ? ' sidebar__row--drop-target' : ''}`}
             onClick={() => void openPath(recent.path)}
             disabled={busy}
             title={recent.path}
+            {...rootDragProps(recent.path)}
           >
             <Folder className="sidebar__icon" size={16} strokeWidth={1.7} aria-hidden="true" />
             <span className="sidebar__label">{recent.name}</span>
           </button>
         ))}
         {root !== null && !recents.some((recent) => recent.path === root.path) && (
-          <div className="sidebar__row sidebar__row--active" aria-current="true">
+          <div
+            className={`sidebar__row sidebar__row--active${isTarget(root.path) ? ' sidebar__row--drop-target' : ''}`}
+            aria-current="true"
+            {...rootDragProps(root.path)}
+          >
             <Folder className="sidebar__icon" size={16} strokeWidth={1.7} aria-hidden="true" />
             <span className="sidebar__label">{root.name}</span>
           </div>

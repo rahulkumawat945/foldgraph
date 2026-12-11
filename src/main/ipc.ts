@@ -1,19 +1,24 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell, type OpenDialogOptions } from 'electron'
 import { promises as fs } from 'node:fs'
 import { IPC } from '@shared/ipc-contract'
 import type {
+  ApplyResult,
   DiskSpaceInfo,
   FavoriteLocation,
+  JournalRecord,
   ListChildrenResult,
+  OperationPlan,
   RecentRoot,
   RootInfo,
   ScannedTree,
   SettingsPatch,
   StartupSettings,
   StartupState,
-  ThemeMode
+  ThemeMode,
+  UndoResult
 } from '@shared/types'
 import { createInvokeHandler } from './ipc-handler'
+import type { OperationsService } from './operations'
 import { pickFolder, type DirectoryPicker, type RootRegistry } from './roots'
 import { IpcFailure, type AllowedOrigins } from './security'
 import type { SettingsStore } from './settings'
@@ -21,6 +26,7 @@ import type { SettingsStore } from './settings'
 interface IpcDependencies {
   settings: SettingsStore
   roots: RootRegistry
+  operations: OperationsService
   allowed: AllowedOrigins
 }
 
@@ -47,6 +53,11 @@ function readOptionalBoolean(request: Record<string, unknown>, field: string): b
 function readOptionalNumber(request: Record<string, unknown>, field: string): number | undefined {
   const value = request[field]
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function readOptionalString(request: Record<string, unknown>, field: string): string | undefined {
+  const value = request[field]
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
 function startupSettings(settings: SettingsStore): StartupSettings {
@@ -83,7 +94,7 @@ async function favoriteLocations(): Promise<FavoriteLocation[]> {
   return existing
 }
 
-export function registerIpcHandlers({ settings, roots, allowed }: IpcDependencies): () => void {
+export function registerIpcHandlers({ settings, roots, operations, allowed }: IpcDependencies): () => void {
   const registered: string[] = []
 
   const directoryPicker: DirectoryPicker = {
@@ -216,6 +227,74 @@ export function registerIpcHandlers({ settings, roots, allowed }: IpcDependencie
 
   invoke<null>(IPC.clearRecents, async () => {
     await settings.clearRecents()
+    return null
+  })
+
+  /**
+   * Operation handlers. The approval actor is fixed to `user` here: automation
+   * plans belong to the M3 CommandBus and never arrive through this bridge.
+   */
+  invoke<OperationPlan>(IPC.planOperations, (request) => {
+    const record = requestRecord(request)
+    return operations.plan(readString(record, 'rootId'), record['operations'])
+  })
+
+  invoke<ApplyResult>(IPC.applyOperations, (request) => {
+    const record = requestRecord(request)
+    return operations.apply(readString(record, 'rootId'), readString(record, 'planId'), 'user')
+  })
+
+  invoke<UndoResult>(IPC.undoOperations, (request) => {
+    const record = requestRecord(request)
+    return operations.undo(readString(record, 'rootId'), readString(record, 'token'))
+  })
+
+  invoke<ApplyResult>(IPC.redoOperations, (request) => {
+    const record = requestRecord(request)
+    return operations.redo(readString(record, 'rootId'), readString(record, 'token'))
+  })
+
+  invoke<JournalRecord[]>(IPC.journalOperations, (request) => {
+    const record = requestRecord(request)
+    return operations.journal(readString(record, 'rootId'), {
+      since: readOptionalString(record, 'since'),
+      limit: readOptionalNumber(record, 'limit')
+    })
+  })
+
+  invoke<null>(IPC.cancelOperations, (request) => {
+    const record = requestRecord(request)
+    operations.cancel(readString(record, 'rootId'))
+    return null
+  })
+
+  invoke<string | null>(IPC.pickMoveDestination, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const rootPath = roots.getRootPath(rootId)
+    const options: OpenDialogOptions = {
+      properties: ['openDirectory'],
+      defaultPath: rootPath,
+      title: 'Move to folder'
+    }
+    const focusedWindow = BrowserWindow.getFocusedWindow()
+    const result =
+      focusedWindow !== null && !focusedWindow.isDestroyed()
+        ? await dialog.showOpenDialog(focusedWindow, options)
+        : await dialog.showOpenDialog(options)
+
+    if (result.canceled || result.filePaths.length === 0) return null
+    // The chosen folder must still be inside the open root.
+    return roots.resolveItem(rootId, result.filePaths[0], true)
+  })
+
+  invoke<null>(IPC.copyText, (request) => {
+    const record = requestRecord(request)
+    const text = record['text']
+    if (typeof text !== 'string') {
+      throw new IpcFailure('INTERNAL_ERROR', 'There is no text to copy.')
+    }
+    clipboard.writeText(text.slice(0, 20_000))
     return null
   })
 

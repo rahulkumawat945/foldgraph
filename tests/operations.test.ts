@@ -1,5 +1,5 @@
 import { promises as fs } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -404,6 +404,69 @@ describe('operation engine', () => {
     expect(result.failed).toHaveLength(1)
     expect(result.failed[0].error?.code).toBe('TRASH_UNAVAILABLE')
     expect(await exists(tree.visibleFile)).toBe(true)
+  })
+
+  it('applies a Keep Both destination name and restores the source on undo', async () => {
+    const source = tree.visibleFile
+    const destination = path.join(await fs.realpath(tree.alpha), 'visible 2.txt')
+    const runner = engine()
+
+    const plan = await runner.plan([
+      { op: 'move', source, destinationDir: tree.alpha, destinationName: 'visible 2.txt' }
+    ])
+    expect(plan.steps[0].conflict).toBeNull()
+    expect(plan.steps[0].destination).toBe(destination)
+
+    const applied = await runner.apply(plan.planId)
+    expect(applied.completed).toHaveLength(1)
+    expect(await exists(destination)).toBe(true)
+    expect(await exists(source)).toBe(false)
+
+    const undone = await runner.undo(applied.undoToken)
+    expect(undone.failed).toHaveLength(0)
+    expect(await exists(source)).toBe(true)
+    expect(await exists(destination)).toBe(false)
+  })
+
+  it('replaces an existing destination only when overwrite is explicit', async () => {
+    const destination = path.join(tree.alpha, 'visible.txt')
+    await writeFile(destination, 'old', 'utf8')
+    const runner = engine()
+
+    const blocked = await runner.plan([
+      { op: 'move', source: tree.visibleFile, destinationDir: tree.alpha }
+    ])
+    expect(blocked.steps[0].conflict).toBe('exists')
+
+    const plan = await runner.plan([
+      { op: 'move', source: tree.visibleFile, destinationDir: tree.alpha, overwrite: true }
+    ])
+    expect(plan.steps[0].conflict).toBeNull()
+    expect(plan.steps[0].warning).toMatch(/replaced/i)
+
+    const applied = await runner.apply(plan.planId)
+    expect(applied.completed).toHaveLength(1)
+    expect(await fs.readFile(destination, 'utf8')).toBe('visible')
+    expect(await exists(tree.visibleFile)).toBe(false)
+  })
+
+  it('refuses to replace a folder that is not empty', async () => {
+    const target = path.join(tree.root, 'dropbox')
+    await mkdir(target)
+    await writeFile(path.join(target, 'kept.txt'), 'keep', 'utf8')
+
+    const runner = engine()
+    const plan = await runner.plan([
+      {
+        op: 'move',
+        source: tree.spaces,
+        destinationDir: tree.root,
+        destinationName: 'dropbox',
+        overwrite: true
+      }
+    ])
+    expect(plan.steps[0].conflict).toBe('exists')
+    expect(plan.steps[0].warning).toMatch(/not empty/i)
   })
 
   it('writes one journal record per applied step and audits undo', async () => {

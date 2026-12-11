@@ -1,8 +1,10 @@
-import { app, BrowserWindow, nativeTheme } from 'electron'
+import { app, BrowserWindow, nativeTheme, shell } from 'electron'
+import path from 'node:path'
 import { IPC } from '@shared/ipc-contract'
 import { getAllowedOrigins } from './app-origin'
 import { registerIpcHandlers } from './ipc'
 import { installApplicationMenu } from './menu'
+import { OperationsService } from './operations'
 import { RootRegistry } from './roots'
 import { SettingsStore } from './settings'
 import { createMainWindow } from './window'
@@ -31,7 +33,20 @@ if (!hasSingleInstanceLock) {
       const roots = new RootRegistry()
       const allowed = getAllowedOrigins()
 
-      registerIpcHandlers({ settings, roots, allowed })
+      const operations = new OperationsService({
+        roots,
+        trashItem: (absolutePath) => shell.trashItem(absolutePath),
+        journalPath: path.join(app.getPath('userData'), 'journal.jsonl'),
+        onProgress: (rootId, progress) => {
+          for (const window of BrowserWindow.getAllWindows()) {
+            if (!window.isDestroyed()) {
+              window.webContents.send(IPC.operationProgress, { rootId, progress })
+            }
+          }
+        }
+      })
+
+      registerIpcHandlers({ settings, roots, operations, allowed })
       installApplicationMenu({ isDevelopment: !app.isPackaged })
 
       nativeTheme.on('updated', () => {

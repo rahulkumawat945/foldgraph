@@ -219,6 +219,28 @@ describe('planOperations', () => {
     expect(new PlanRegistry().max).toBe(20)
   })
 
+  it('marks two operations destined for the same new name as a conflict', async () => {
+    const result = await plan(
+      [
+        { op: 'move', source: tree.visibleFile, destinationDir: tree.alpha, destinationName: 'same.txt' },
+        { op: 'copy', source: tree.hiddenFile, destinationDir: tree.alpha, destinationName: 'same.txt' }
+      ],
+      { caseInsensitive: false }
+    )
+    expect(result.steps[0].conflict).toBeNull()
+    expect(result.steps[1].conflict).toBe('exists')
+    expect(result.steps[1].warning).toMatch(/already targets/i)
+    expect(hasBlockingConflicts(result)).toBe(true)
+  })
+
+  it('rejects an invalid explicit destination name without a filesystem call', async () => {
+    const result = await plan([
+      { op: 'move', source: tree.visibleFile, destinationDir: tree.alpha, destinationName: 'a/b' }
+    ])
+    expect(result.steps[0].conflict).toBe('invalid-name')
+    expect(result.steps[0].destination).toBeNull()
+  })
+
   it('rejects a destination directory that is a symlink escaping the root', async () => {
     if (process.platform === 'win32') return
 

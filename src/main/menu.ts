@@ -41,7 +41,31 @@ export function installApplicationMenu(options: { isDevelopment: boolean }): voi
         ...(isMac ? [] : [{ type: 'separator' as const }, { role: 'quit' as const }])
       ]
     },
-    { role: 'editMenu' },
+    {
+      label: 'Edit',
+      submenu: [
+        // Do not register these accelerators with the OS menu: the renderer
+        // needs the keydown first so Cmd/Ctrl+Z keeps working inside text
+        // fields and only falls through to file undo elsewhere.
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          registerAccelerator: false,
+          click: () => sendCommand('undo')
+        },
+        {
+          label: 'Redo',
+          accelerator: isMac ? 'Shift+Cmd+Z' : 'Ctrl+Y',
+          registerAccelerator: false,
+          click: () => sendCommand('redo')
+        },
+        { type: 'separator' as const },
+        { role: 'cut' as const },
+        { role: 'copy' as const },
+        { role: 'paste' as const },
+        { role: 'selectAll' as const }
+      ]
+    },
     {
       label: 'View',
       submenu: [

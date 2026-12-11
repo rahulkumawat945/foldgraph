@@ -7,18 +7,29 @@ import type {
   RecentRoot,
   RootInfo,
   ScannedNode,
+  StepResult,
   ThemeMode
 } from '@shared/types'
 import { applyTheme, persistTheme, storedTheme, systemPrefersDark } from '../lib/theme'
+import { remapPath, remapPaths } from '../lib/paths'
 import { findMatches, rangeWithinSiblings, type DirectoryTotals } from './model'
+import { isUnderAny, mutationPaths, type MutationDirection } from './mutations'
 import type { SettingsPatch } from '@shared/types'
 
 export type AppStatus = 'welcome' | 'loading' | 'ready' | 'error'
 export type SelectionMode = 'single' | 'toggle' | 'range'
 
+export type ToastActionKind = 'undo' | 'review'
+
+export interface ToastAction {
+  kind: ToastActionKind
+  label: string
+}
+
 export interface ToastState {
   message: string
   token: number
+  action?: ToastAction
 }
 
 interface GraphState {
@@ -88,12 +99,64 @@ interface GraphState {
   toggleInspector(): void
   requestFit(): void
   clearFocusPath(): void
-  showToast(message: string): void
+  showToast(message: string, action?: ToastState['action']): void
   dismissToast(token: number): void
   setError(message: string | null): void
+  /** Re-scan after a mutation and remap expansion, fold and selection. */
+  refreshAfterMutation(results: readonly StepResult[], direction: MutationDirection): Promise<void>
 }
 
 let toastToken = 1
+
+interface GraphData {
+  nodes: Record<string, GraphNode>
+  childrenByDir: Record<string, string[]>
+  totals: Record<string, DirectoryTotals>
+  loaded: Set<string>
+}
+
+function buildGraphData(tree: ScannedNode): GraphData {
+  const nodes: Record<string, GraphNode> = {}
+  const childrenByDir: Record<string, string[]> = {}
+  const totals: Record<string, DirectoryTotals> = {}
+  const loaded = new Set<string>()
+
+  const walk = (node: ScannedNode): void => {
+    const { children, total, truncated, ...graphNode } = node
+
+    // `children` is only present for directories the scan actually read.
+    const childNodes = (children ?? []) as ScannedNode[]
+    const childIds = childNodes.map((child) => child.path)
+    if (children !== undefined) {
+      childrenByDir[node.path] = childIds
+      loaded.add(node.path)
+    }
+    if (total !== undefined || truncated !== undefined) {
+      totals[node.path] = { total: total ?? childIds.length, truncated: truncated ?? false }
+    }
+
+    nodes[graphNode.path] = {
+      id: graphNode.path,
+      rootId: graphNode.rootId,
+      parentId: graphNode.parentId,
+      path: graphNode.path,
+      name: graphNode.name,
+      kind: graphNode.kind,
+      isSymlink: graphNode.isSymlink,
+      isPackage: graphNode.isPackage,
+      isHidden: graphNode.isHidden,
+      hasChildren: graphNode.hasChildren,
+      ...(graphNode.size !== undefined ? { size: graphNode.size } : {}),
+      ...(graphNode.modifiedAt !== undefined ? { modifiedAt: graphNode.modifiedAt } : {}),
+      ...(graphNode.error !== undefined ? { error: graphNode.error } : {})
+    }
+
+    for (const child of childNodes) walk(child)
+  }
+
+  walk(tree)
+  return { nodes, childrenByDir, totals, loaded }
+}
 
 function emptyGraph(): Pick<
   GraphState,
@@ -236,45 +299,7 @@ export const useGraphStore = create<GraphState>()((set, get) => {
           return
         }
 
-        const nodes: Record<string, GraphNode> = {}
-        const childrenByDir: Record<string, string[]> = {}
-        const totals: Record<string, DirectoryTotals> = {}
-        const loaded = new Set<string>()
-
-        const walk = (node: ScannedNode): void => {
-          const { children, total, truncated, ...graphNode } = node
-
-          // `children` is only present for directories the scan actually read.
-          const childNodes = (children ?? []) as ScannedNode[]
-          const childIds = childNodes.map((child) => child.path)
-          if (children !== undefined) {
-            childrenByDir[node.path] = childIds
-            loaded.add(node.path)
-          }
-          if (total !== undefined || truncated !== undefined) {
-            totals[node.path] = { total: total ?? childIds.length, truncated: truncated ?? false }
-          }
-
-          nodes[graphNode.path] = {
-            id: graphNode.path,
-            rootId: graphNode.rootId,
-            parentId: graphNode.parentId,
-            path: graphNode.path,
-            name: graphNode.name,
-            kind: graphNode.kind,
-            isSymlink: graphNode.isSymlink,
-            isPackage: graphNode.isPackage,
-            isHidden: graphNode.isHidden,
-            hasChildren: graphNode.hasChildren,
-            ...(graphNode.size !== undefined ? { size: graphNode.size } : {}),
-            ...(graphNode.modifiedAt !== undefined ? { modifiedAt: graphNode.modifiedAt } : {}),
-            ...(graphNode.error !== undefined ? { error: graphNode.error } : {})
-          }
-
-          for (const child of childNodes) walk(child)
-        }
-
-        walk(result.value.root)
+        const { nodes, childrenByDir, totals, loaded } = buildGraphData(result.value.root)
 
         // Level-one folders start expanded so their groups show as columns.
         const expanded = new Set<string>([root.path])
@@ -293,6 +318,97 @@ export const useGraphStore = create<GraphState>()((set, get) => {
       const root = get().root
       if (root === null) return
       await get().loadInitial(root)
+    },
+
+    async refreshAfterMutation(results, direction): Promise<void> {
+      const root = get().root
+      if (root === null) return
+      const platform = window.branch.platform
+      const { mappings, removed } = mutationPaths(results, direction)
+
+      const previous = {
+        expanded: new Set(get().expanded),
+        folded: new Set(get().folded),
+        selection: new Set(get().selection),
+        primary: get().primary,
+        focusPath: get().focusPath
+      }
+
+      const filterRemoved = (values: Iterable<string>): Set<string> => {
+        const next = new Set<string>()
+        for (const value of values) {
+          if (!isUnderAny(value, removed, platform)) next.add(value)
+        }
+        return next
+      }
+
+      const remapAlive = (values: Iterable<string>): Set<string> =>
+        filterRemoved(remapPaths(values, mappings, platform))
+
+      try {
+        const result = await window.branch.scanTree({
+          rootId: root.id,
+          depth: get().scanDepth
+        })
+        if (get().root?.id !== root.id) return
+        if (!result.ok) {
+          set({ error: result.error.message })
+          return
+        }
+
+        const data = buildGraphData(result.value.root)
+
+        const expanded = remapAlive(previous.expanded)
+        expanded.add(root.path)
+        const folded = remapAlive(previous.folded)
+        const selection = remapAlive(previous.selection)
+
+        const mappedPrimary = previous.primary === null ? null : remapPath(previous.primary, mappings, platform)
+        const primary = mappedPrimary ?? selection.values().next().value ?? null
+        const mappedFocus = previous.focusPath === null ? null : remapPath(previous.focusPath, mappings, platform)
+
+        set({
+          nodes: data.nodes,
+          childrenByDir: data.childrenByDir,
+          totals: data.totals,
+          loaded: data.loaded,
+          expanded,
+          folded,
+          selection,
+          primary,
+          anchor: primary,
+          focusPath: mappedFocus,
+          errors: {}
+        })
+
+        // Re-list every directory that was expanded before the mutation so
+        // lazily-loaded subtrees at the new paths come back without a reload.
+        // Collapsed-but-loaded folders stay collapsed; expanding them later
+        // re-lists on demand.
+        const reload = remapAlive(previous.expanded)
+        reload.add(root.path)
+        const ordered = [...reload].sort(
+          (a, b) => a.split(/[\\/]/).length - b.split(/[\\/]/).length
+        )
+        for (const dir of ordered) {
+          if (get().root?.id !== root.id) return
+          if (data.loaded.has(dir)) continue
+          await get().expandFolder(dir)
+        }
+
+        // Drop selections that no longer exist after the reload finished.
+        const current = get()
+        const alive = new Set([...current.selection].filter((path) => current.nodes[path] !== undefined))
+        const nextPrimary =
+          current.primary !== null && current.nodes[current.primary] !== undefined
+            ? current.primary
+            : (alive.values().next().value ?? null)
+        if (alive.size !== current.selection.size || nextPrimary !== current.primary) {
+          set({ selection: alive, primary: nextPrimary, anchor: nextPrimary })
+        }
+      } catch (cause) {
+        set({ error: messageFor(cause) })
+      }
     },
 
     async chooseFolder(): Promise<void> {
@@ -578,9 +694,9 @@ export const useGraphStore = create<GraphState>()((set, get) => {
       set({ focusPath: null })
     },
 
-    showToast(message): void {
+    showToast(message, action): void {
       toastToken += 1
-      set({ toast: { message, token: toastToken } })
+      set({ toast: { message, token: toastToken, ...(action !== undefined ? { action } : {}) } })
     },
 
     dismissToast(token): void {

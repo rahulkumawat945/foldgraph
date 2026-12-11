@@ -191,6 +191,27 @@ function samePathInsensitive(a: string, b: string, caseInsensitive: boolean): bo
   return caseInsensitive && a !== b && a.toLowerCase() === b.toLowerCase()
 }
 
+/**
+ * "Replace" is destructive, so the engine only permits it for a file or an
+ * empty folder. A non-empty folder would silently discard a tree, which is
+ * exactly what the ticket forbids.
+ */
+async function canReplace(targetPath: string): Promise<boolean> {
+  let stats
+  try {
+    stats = await fs.lstat(targetPath)
+  } catch {
+    return false
+  }
+  if (stats.isSymbolicLink() || stats.isFile()) return true
+  if (!stats.isDirectory()) return false
+  try {
+    return (await fs.readdir(targetPath)).length === 0
+  } catch {
+    return false
+  }
+}
+
 function sourceLabel(operation: Operation): string {
   switch (operation.op) {
     case 'move':
@@ -237,10 +258,19 @@ function assertOperation(operation: unknown, index: number): asserts operation i
   }
   switch (kind) {
     case 'move':
-    case 'copy':
+    case 'copy': {
       requireString('source')
       requireString('destinationDir')
+      const destinationName = record['destinationName']
+      if (destinationName !== undefined && (typeof destinationName !== 'string' || destinationName.trim().length === 0)) {
+        throw new OperationsError('INVALID_OPERATION', `Operation ${index} has an invalid "destinationName".`)
+      }
+      const overwrite = record['overwrite']
+      if (overwrite !== undefined && typeof overwrite !== 'boolean') {
+        throw new OperationsError('INVALID_OPERATION', `Operation ${index} has an invalid "overwrite" flag.`)
+      }
       break
+    }
     case 'rename':
       requireString('path')
       requireString('newName')
@@ -323,6 +353,11 @@ export async function planOperations(options: PlanOperationsOptions): Promise<Op
   const steps: PlannedStep[] = []
   const seen = new Set<string>()
   const affectedDirectories = new Set<string>()
+  /** Destinations claimed by earlier steps so two items cannot race for one name. */
+  const plannedDestinations = new Set<string>()
+
+  const destinationKey = (targetPath: string): string =>
+    caseInsensitive ? targetPath.toLowerCase() : targetPath
 
   for (let index = 0; index < options.operations.length; index += 1) {
     const raw = options.operations[index]
@@ -348,7 +383,19 @@ export async function planOperations(options: PlanOperationsOptions): Promise<Op
         const sourceInfo = await resolveSource(roots, operation.source)
         source = sourceInfo.path
         const destinationDir = await resolveDirectory(roots, operation.destinationDir)
-        destination = path.join(destinationDir, path.basename(source))
+        const destinationName = operation.destinationName ?? path.basename(source)
+
+        const nameValidation = validateName(destinationName, { platform })
+        stepWarnings.push(...nameValidation.warnings)
+        if (!nameValidation.valid) {
+          conflict = 'invalid-name'
+          stepWarning = nameValidation.reason ?? 'The name is not valid on this platform.'
+          break
+        }
+
+        destination = path.join(destinationDir, destinationName)
+        const destinationClaimed = plannedDestinations.has(destinationKey(destination))
+        plannedDestinations.add(destinationKey(destination))
         affectedDirectories.add(path.dirname(source))
         affectedDirectories.add(destinationDir)
 
@@ -365,11 +412,23 @@ export async function planOperations(options: PlanOperationsOptions): Promise<Op
             "A folder can't be moved or copied into itself.",
             source
           )
+        } else if (destinationClaimed) {
+          conflict = 'exists'
+          stepWarning = `Another item in this batch already targets "${destinationName}".`
         }
 
         if (conflict === null && (await pathExists(destination))) {
-          conflict = 'exists'
-          stepWarning = `An item named "${path.basename(destination)}" already exists there.`
+          if (operation.overwrite === true) {
+            if (await canReplace(destination)) {
+              stepWarning = `The existing "${destinationName}" will be replaced.`
+            } else {
+              conflict = 'exists'
+              stepWarning = `"${destinationName}" is a folder that is not empty; only files and empty folders can be replaced.`
+            }
+          } else {
+            conflict = 'exists'
+            stepWarning = `An item named "${destinationName}" already exists there.`
+          }
         }
 
         if (conflict === null && operation.op === 'move') {
@@ -403,12 +462,18 @@ export async function planOperations(options: PlanOperationsOptions): Promise<Op
         // the parent. Re-check anyway in case a platform quirk slips through.
         await contain(roots, destination, true)
 
+        const renameClaimed = plannedDestinations.has(destinationKey(destination))
+        plannedDestinations.add(destinationKey(destination))
+
         if (destination === source) {
           conflict = 'exists'
           stepWarning = 'The new name matches the current name.'
         } else if (samePathInsensitive(destination, source, caseInsensitive)) {
           conflict = 'case-only'
           stepWarning = 'Only the letter case changes; the rename goes through a temporary name.'
+        } else if (renameClaimed) {
+          conflict = 'exists'
+          stepWarning = `Another item in this batch already targets "${operation.newName}".`
         } else if (await pathExists(destination)) {
           conflict = 'exists'
           stepWarning = `An item named "${operation.newName}" already exists.`
@@ -430,7 +495,12 @@ export async function planOperations(options: PlanOperationsOptions): Promise<Op
 
         destination = path.join(parentDirectory, operation.name)
         await contain(roots, destination, true)
-        if (await pathExists(destination)) {
+        const mkdirClaimed = plannedDestinations.has(destinationKey(destination))
+        plannedDestinations.add(destinationKey(destination))
+        if (mkdirClaimed) {
+          conflict = 'exists'
+          stepWarning = `Another item in this batch already targets "${operation.name}".`
+        } else if (await pathExists(destination)) {
           conflict = 'exists'
           stepWarning = `An item named "${operation.name}" already exists.`
         }
