@@ -28,7 +28,9 @@ function contentSecurityPolicyPlugin(): Plugin {
 export default defineConfig({
   main: {
     resolve: { alias },
-    plugins: [externalizeDepsPlugin()]
+    // d3-hierarchy ships ESM only; bundle it into the CJS main process instead
+    // of leaving a require() that Electron cannot load.
+    plugins: [externalizeDepsPlugin({ exclude: ['d3-hierarchy'] })]
   },
   preload: {
     resolve: { alias },

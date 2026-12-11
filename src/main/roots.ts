@@ -97,8 +97,9 @@ export class RootRegistry {
   }
 
   /**
-   * M1.2 replaces the body with a real scan. The containment contract is final:
-   * the target must resolve inside the root's real path.
+   * M1.4 replaces the body with a real scan backed by `src/core/scan.ts`. The
+   * containment contract is final: the target must resolve inside the root's
+   * real path.
    */
   async listChildren(rootId: unknown, dirPath: unknown): Promise<GraphNode[]> {
     const rootPath = this.getRootPath(rootId)
