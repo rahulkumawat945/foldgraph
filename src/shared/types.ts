@@ -36,10 +36,35 @@ export interface GraphNode {
   kind: FileKind
   isSymlink: boolean
   isPackage: boolean
+  isHidden: boolean
   hasChildren: boolean
   size?: number
   modifiedAt?: string
   error?: NodeError
+}
+
+/** A directory scan node: a `GraphNode` whose loaded children are attached. */
+export interface ScannedNode extends GraphNode {
+  children?: ScannedNode[]
+  /** Entries that survived the filters before the per-directory limit. */
+  total?: number
+  /** True when the directory had more entries than the limit. */
+  truncated?: boolean
+}
+
+export interface ScannedTree {
+  root: ScannedNode
+  depth: number
+  showFiles: boolean
+  showHidden: boolean
+}
+
+export interface ListChildrenResult {
+  /** Real path of the listed directory. */
+  path: string
+  entries: GraphNode[]
+  total: number
+  truncated: boolean
 }
 
 export type FsChangeType = 'add' | 'change' | 'unlink' | 'addDir' | 'unlinkDir'
@@ -94,14 +119,45 @@ export interface AppSettings {
   windowState: WindowState | null
 }
 
+export interface StartupSettings {
+  theme: ThemeMode
+  scanDepth: number
+  showFiles: boolean
+  showHidden: boolean
+  animations: boolean
+}
+
+export interface FavoriteLocation {
+  label: string
+  path: string
+}
+
 export interface StartupState {
   lastRoot: RootInfo | null
   /** Set when a last root was stored but can no longer be opened. */
   lastRootUnavailablePath: string | null
   recents: RecentRoot[]
+  settings: StartupSettings
+  favorites: FavoriteLocation[]
+  /** Current OS appearance, used when the saved theme is `system`. */
+  systemDark: boolean
 }
 
-export type MenuCommand = 'open-folder'
+export interface DiskSpaceInfo {
+  volumeName: string
+  freeBytes: number
+  totalBytes: number
+}
+
+export interface SettingsPatch {
+  theme?: ThemeMode
+  scanDepth?: number
+  showFiles?: boolean
+  showHidden?: boolean
+  animations?: boolean
+}
+
+export type MenuCommand = 'open-folder' | 'fit-graph'
 
 /*
  * Operation contract for M2/M3. No executor exists yet; the types are declared

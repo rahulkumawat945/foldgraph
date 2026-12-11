@@ -1,6 +1,18 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from 'electron'
+import { promises as fs } from 'node:fs'
 import { IPC } from '@shared/ipc-contract'
-import type { GraphNode, RecentRoot, RootInfo, StartupState } from '@shared/types'
+import type {
+  DiskSpaceInfo,
+  FavoriteLocation,
+  ListChildrenResult,
+  RecentRoot,
+  RootInfo,
+  ScannedTree,
+  SettingsPatch,
+  StartupSettings,
+  StartupState,
+  ThemeMode
+} from '@shared/types'
 import { createInvokeHandler } from './ipc-handler'
 import { pickFolder, type DirectoryPicker, type RootRegistry } from './roots'
 import { IpcFailure, type AllowedOrigins } from './security'
@@ -27,6 +39,50 @@ function readString(request: Record<string, unknown>, field: string): string {
   return value
 }
 
+function readOptionalBoolean(request: Record<string, unknown>, field: string): boolean | undefined {
+  const value = request[field]
+  return typeof value === 'boolean' ? value : undefined
+}
+
+function readOptionalNumber(request: Record<string, unknown>, field: string): number | undefined {
+  const value = request[field]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function startupSettings(settings: SettingsStore): StartupSettings {
+  const current = settings.get()
+  return {
+    theme: current.theme,
+    scanDepth: current.scanDepth,
+    showFiles: current.showFiles,
+    showHidden: current.showHidden,
+    animations: current.animations
+  }
+}
+
+function validTheme(value: unknown): ThemeMode | undefined {
+  return value === 'light' || value === 'dark' || value === 'system' ? value : undefined
+}
+
+async function favoriteLocations(): Promise<FavoriteLocation[]> {
+  const candidates: FavoriteLocation[] = [
+    { label: 'Desktop', path: app.getPath('desktop') },
+    { label: 'Documents', path: app.getPath('documents') },
+    { label: 'Downloads', path: app.getPath('downloads') }
+  ]
+
+  const existing: FavoriteLocation[] = []
+  for (const candidate of candidates) {
+    try {
+      const stats = await fs.stat(candidate.path)
+      if (stats.isDirectory()) existing.push(candidate)
+    } catch {
+      // A missing OS favorite is simply not shown.
+    }
+  }
+  return existing
+}
+
 export function registerIpcHandlers({ settings, roots, allowed }: IpcDependencies): () => void {
   const registered: string[] = []
 
@@ -48,22 +104,28 @@ export function registerIpcHandlers({ settings, roots, allowed }: IpcDependencie
   invoke<StartupState>(IPC.startup, async () => {
     const recents = await settings.recents()
     const lastRootPath = settings.get().lastRootPath
+    const base = {
+      settings: startupSettings(settings),
+      favorites: await favoriteLocations(),
+      systemDark: nativeTheme.shouldUseDarkColors
+    }
 
     if (lastRootPath === null) {
-      return { lastRoot: null, lastRootUnavailablePath: null, recents }
+      return { ...base, lastRoot: null, lastRootUnavailablePath: null, recents }
     }
 
     try {
       const lastRoot = await roots.openRoot(lastRootPath)
       await settings.addRecent(lastRoot.path, lastRoot.name)
       return {
+        ...base,
         lastRoot,
         lastRootUnavailablePath: null,
         recents: await settings.recents()
       }
     } catch {
       // Missing or unreadable last root is a non-blocking welcome note, not an error.
-      return { lastRoot: null, lastRootUnavailablePath: lastRootPath, recents }
+      return { ...base, lastRoot: null, lastRootUnavailablePath: lastRootPath, recents }
     }
   })
 
@@ -80,11 +142,74 @@ export function registerIpcHandlers({ settings, roots, allowed }: IpcDependencie
     return root
   })
 
-  invoke<GraphNode[]>(IPC.listChildren, async (request) => {
+  invoke<ScannedTree>(IPC.scanTree, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const current = settings.get()
+    return roots.scanTree(rootId, {
+      depth: readOptionalNumber(record, 'depth') ?? current.scanDepth,
+      showFiles: readOptionalBoolean(record, 'showFiles') ?? current.showFiles,
+      showHidden: readOptionalBoolean(record, 'showHidden') ?? current.showHidden,
+      limit: readOptionalNumber(record, 'limitPerDir')
+    })
+  })
+
+  invoke<ListChildrenResult>(IPC.listChildren, async (request) => {
     const record = requestRecord(request)
     const rootId = readString(record, 'rootId')
     const dirPath = readString(record, 'dirPath')
-    return roots.listChildren(rootId, dirPath)
+    const current = settings.get()
+    return roots.listChildren(rootId, dirPath, {
+      showFiles: readOptionalBoolean(record, 'showFiles') ?? current.showFiles,
+      showHidden: readOptionalBoolean(record, 'showHidden') ?? current.showHidden,
+      limit: readOptionalNumber(record, 'limit')
+    })
+  })
+
+  invoke<string>(IPC.icon, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const targetPath = readString(record, 'path')
+    return (await roots.icon(rootId, targetPath)) ?? ''
+  })
+
+  invoke<DiskSpaceInfo>(IPC.diskSpace, async (request) => {
+    const record = requestRecord(request)
+    return roots.diskSpace(readString(record, 'rootId'))
+  })
+
+  invoke<null>(IPC.revealItem, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const targetPath = readString(record, 'path')
+    const resolved = await roots.resolveItem(rootId, targetPath, false)
+    shell.showItemInFolder(resolved)
+    return null
+  })
+
+  invoke<null>(IPC.copyPath, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const targetPath = readString(record, 'path')
+    const resolved = await roots.resolveItem(rootId, targetPath, false)
+    clipboard.writeText(resolved)
+    return null
+  })
+
+  invoke<StartupSettings>(IPC.updateSettings, async (request) => {
+    const record = requestRecord(request)
+    const patch: SettingsPatch = {}
+    const theme = validTheme(record.theme)
+    if (theme !== undefined) patch.theme = theme
+    if (typeof record.showFiles === 'boolean') patch.showFiles = record.showFiles
+    if (typeof record.showHidden === 'boolean') patch.showHidden = record.showHidden
+    if (typeof record.animations === 'boolean') patch.animations = record.animations
+    if (typeof record.scanDepth === 'number' && Number.isInteger(record.scanDepth)) {
+      patch.scanDepth = record.scanDepth
+    }
+
+    await settings.update(patch)
+    return startupSettings(settings)
   })
 
   invoke<RecentRoot[]>(IPC.recents, () => settings.recents())

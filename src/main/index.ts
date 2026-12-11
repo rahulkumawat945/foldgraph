@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, nativeTheme } from 'electron'
+import { IPC } from '@shared/ipc-contract'
 import { getAllowedOrigins } from './app-origin'
 import { registerIpcHandlers } from './ipc'
 import { installApplicationMenu } from './menu'
@@ -32,6 +33,15 @@ if (!hasSingleInstanceLock) {
 
       registerIpcHandlers({ settings, roots, allowed })
       installApplicationMenu({ isDevelopment: !app.isPackaged })
+
+      nativeTheme.on('updated', () => {
+        const shouldUseDarkColors = nativeTheme.shouldUseDarkColors
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) {
+            window.webContents.send(IPC.themeChanged, { shouldUseDarkColors })
+          }
+        }
+      })
 
       createMainWindow(allowed)
 

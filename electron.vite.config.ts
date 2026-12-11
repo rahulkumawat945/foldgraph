@@ -38,6 +38,9 @@ export default defineConfig({
   },
   renderer: {
     resolve: { alias },
+    build: {
+      minify: 'esbuild'
+    },
     plugins: [react(), contentSecurityPolicyPlugin()]
   }
 })

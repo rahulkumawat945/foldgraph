@@ -48,9 +48,11 @@ export function installApplicationMenu(options: { isDevelopment: boolean }): voi
         ...(options.isDevelopment
           ? [{ role: 'reload' as const }, { role: 'toggleDevTools' as const }, { type: 'separator' as const }]
           : []),
-        { role: 'resetZoom' as const },
-        { role: 'zoomIn' as const },
-        { role: 'zoomOut' as const },
+        {
+          label: 'Fit Graph',
+          accelerator: 'CmdOrCtrl+0',
+          click: () => sendCommand('fit-graph')
+        },
         { type: 'separator' as const },
         { role: 'togglefullscreen' as const }
       ]

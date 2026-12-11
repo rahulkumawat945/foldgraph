@@ -73,14 +73,18 @@ describe('RootRegistry', () => {
     await expect(registry.openRoot(link)).rejects.toMatchObject({ code: 'PATH_NOT_FOUND' })
   })
 
-  it('returns an empty stub listing for a directory inside the root', async () => {
+  it('lists real children inside the root', async () => {
     const root = await makeFolder('root')
     const child = path.join(root, 'child')
     await mkdir(child)
+    await writeFile(path.join(root, 'notes.txt'), 'hello', 'utf8')
 
     const info = await registry.openRoot(root)
-    await expect(registry.listChildren(info.id, child)).resolves.toEqual([])
-    await expect(registry.listChildren(info.id, root)).resolves.toEqual([])
+    const listing = await registry.listChildren(info.id, info.path)
+    expect(listing.entries.map((entry) => entry.name)).toEqual(['child', 'notes.txt'])
+    expect(listing.entries[0]).toMatchObject({ kind: 'folder', parentId: info.path })
+    expect(listing.total).toBe(2)
+    expect(listing.truncated).toBe(false)
   })
 
   it('rejects a listing target outside the root', async () => {

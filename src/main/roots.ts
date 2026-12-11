@@ -1,8 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { GraphNode, RootInfo } from '@shared/types'
+import { listDirectory, scanTree as scanTreeCore, ScanError, type DirectoryEntry, type ScanTreeNode } from '@core/scan'
+import { PathSafetyError, resolveWithinRoot } from '@core/path-safety'
+import type {
+  DiskSpaceInfo,
+  GraphNode,
+  ListChildrenResult,
+  RootInfo,
+  ScannedNode,
+  ScannedTree
+} from '@shared/types'
 import { filesystemFailure, IpcFailure } from './security'
+import { fileIconDataUrl } from './icons'
 
 export function normalizePathInput(input: unknown): string {
   if (typeof input !== 'string' || input.trim().length === 0) {
@@ -65,9 +75,90 @@ export async function pickFolder(registry: RootRegistry, picker: DirectoryPicker
   return registry.openRoot(result.filePaths[0])
 }
 
+/** Map core scan errors onto the renderer-facing IPC error contract. */
+export function scanIpcFailure(error: unknown): IpcFailure {
+  if (error instanceof IpcFailure) return error
+  if (error instanceof PathSafetyError) {
+    switch (error.code) {
+      case 'PATH_OUTSIDE_ROOT':
+        return new IpcFailure('PATH_OUTSIDE_ROOT', error.message, error.path)
+      case 'PATH_NOT_FOUND':
+        return new IpcFailure('PATH_NOT_FOUND', error.message, error.path)
+      case 'PERMISSION_DENIED':
+        return new IpcFailure('PERMISSION_DENIED', error.message, error.path)
+      case 'ELOOP':
+        return new IpcFailure('SYMLINK_LOOP', error.message, error.path)
+      default:
+        return new IpcFailure('INVALID_PATH', error.message, error.path)
+    }
+  }
+  if (error instanceof ScanError) {
+    switch (error.code) {
+      case 'EACCES':
+      case 'EPERM':
+        return new IpcFailure('PERMISSION_DENIED', error.message, error.path)
+      case 'ENOENT':
+        return new IpcFailure('PATH_NOT_FOUND', error.message, error.path)
+      case 'ENOTDIR':
+        return new IpcFailure('NOT_A_DIRECTORY', error.message, error.path)
+      case 'ELOOP':
+        return new IpcFailure('SYMLINK_LOOP', error.message, error.path)
+      case 'EINVAL':
+        return new IpcFailure('INVALID_PATH', error.message, error.path)
+      default:
+        return new IpcFailure('INTERNAL_ERROR', error.message, error.path)
+    }
+  }
+  return filesystemFailure(error)
+}
+
+function toGraphNode(entry: DirectoryEntry, rootId: string, parentId: string | null): GraphNode {
+  const node: GraphNode = {
+    id: entry.path,
+    rootId,
+    parentId,
+    path: entry.path,
+    name: entry.name,
+    kind: entry.kind,
+    isSymlink: entry.isSymlink,
+    isPackage: entry.isPackage,
+    isHidden: entry.name.startsWith('.'),
+    hasChildren: entry.hasChildren
+  }
+  if (entry.size !== undefined) node.size = entry.size
+  if (entry.modifiedAt !== undefined) node.modifiedAt = entry.modifiedAt
+  if (entry.error !== undefined) node.error = entry.error
+  return node
+}
+
+function toScannedNode(node: ScanTreeNode, rootId: string, parentId: string | null): ScannedNode {
+  const scanned: ScannedNode = {
+    ...toGraphNode(node, rootId, parentId),
+    children: node.children?.map((child) => toScannedNode(child, rootId, node.path))
+  }
+  if (node.total !== undefined) scanned.total = node.total
+  if (node.truncated !== undefined) scanned.truncated = node.truncated
+  return scanned
+}
+
+export interface ScanOptions {
+  depth?: number
+  showFiles?: boolean
+  showHidden?: boolean
+  limit?: number
+}
+
+export interface ListOptions {
+  showFiles?: boolean
+  showHidden?: boolean
+  limit?: number
+}
+
 /**
  * Session-scoped root registry: `rootId -> resolved absolute path`. Recents are
- * persisted separately in the settings store.
+ * persisted separately in the settings store. The registry also owns the
+ * containment check for every scan, so a renderer can never ask for a path
+ * outside the folder it opened.
  */
 export class RootRegistry {
   private readonly idByPath = new Map<string, string>()
@@ -86,25 +177,116 @@ export class RootRegistry {
   }
 
   getRootPath(rootId: unknown): string {
-    if (typeof rootId !== 'string' || rootId.length === 0) {
-      throw new IpcFailure('ROOT_NOT_FOUND', 'The folder is no longer open.')
-    }
-    const rootPath = this.pathById.get(rootId)
-    if (rootPath === undefined) {
-      throw new IpcFailure('ROOT_NOT_FOUND', 'The folder is no longer open.')
-    }
+    const id = this.requireRootId(rootId)
+    const rootPath = this.pathById.get(id)
+    if (rootPath === undefined) throw new IpcFailure('ROOT_NOT_FOUND', 'The folder is no longer open.')
     return rootPath
   }
 
-  /**
-   * M1.4 replaces the body with a real scan backed by `src/core/scan.ts`. The
-   * containment contract is final: the target must resolve inside the root's
-   * real path.
-   */
-  async listChildren(rootId: unknown, dirPath: unknown): Promise<GraphNode[]> {
+  private requireRootId(rootId: unknown): string {
+    if (typeof rootId !== 'string' || rootId.length === 0) {
+      throw new IpcFailure('ROOT_NOT_FOUND', 'The folder is no longer open.')
+    }
+    if (!this.pathById.has(rootId)) {
+      throw new IpcFailure('ROOT_NOT_FOUND', 'The folder is no longer open.')
+    }
+    return rootId
+  }
+
+  /** Depth-limited initial graph scan for a registered root. */
+  async scanTree(rootId: unknown, options: ScanOptions = {}): Promise<ScannedTree> {
+    const id = this.requireRootId(rootId)
+    const rootPath = this.getRootPath(id)
+    const showFiles = options.showFiles ?? true
+    const showHidden = options.showHidden ?? false
+
+    try {
+      const result = await scanTreeCore(rootPath, {
+        depth: options.depth,
+        showFiles,
+        showHidden,
+        limitPerDir: options.limit
+      })
+      return {
+        root: toScannedNode(result.root, id, null),
+        depth: result.depth,
+        showFiles,
+        showHidden
+      }
+    } catch (error) {
+      throw scanIpcFailure(error)
+    }
+  }
+
+  /** List one directory lazily; the result is cached by the renderer. */
+  async listChildren(rootId: unknown, dirPath: unknown, options: ListOptions = {}): Promise<ListChildrenResult> {
     const rootPath = this.getRootPath(rootId)
-    await this.requireDirectoryWithinRoot(rootPath, dirPath)
-    return []
+    if (typeof dirPath !== 'string' || dirPath.trim().length === 0) {
+      throw new IpcFailure('INVALID_PATH', 'A folder path is required.')
+    }
+
+    // Prove containment before scanning so an escape keeps its precise code
+    // instead of being flattened by the core scan's portable error mapping.
+    try {
+      await resolveWithinRoot(rootPath, dirPath, { followFinal: true })
+    } catch (error) {
+      throw scanIpcFailure(error)
+    }
+
+    try {
+      const listing = await listDirectory({
+        rootPath,
+        dirPath,
+        showFiles: options.showFiles ?? true,
+        showHidden: options.showHidden ?? false,
+        limit: options.limit
+      })
+      return {
+        path: listing.path,
+        entries: listing.entries.map((entry) => toGraphNode(entry, String(rootId), listing.path)),
+        total: listing.total,
+        truncated: listing.truncated
+      }
+    } catch (error) {
+      throw scanIpcFailure(error)
+    }
+  }
+
+  /** Resolve any item inside the root, rejecting symlink escapes. */
+  async resolveItem(rootId: unknown, targetPath: unknown, followFinal = true): Promise<string> {
+    const rootPath = this.getRootPath(rootId)
+    if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+      throw new IpcFailure('INVALID_PATH', 'An item path is required.')
+    }
+
+    try {
+      return await resolveWithinRoot(rootPath, targetPath, { followFinal })
+    } catch (error) {
+      throw scanIpcFailure(error)
+    }
+  }
+
+  async icon(rootId: unknown, targetPath: unknown): Promise<string | null> {
+    const resolved = await this.resolveItem(rootId, targetPath)
+    let statsKey: string | undefined
+    try {
+      const stats = await fs.lstat(resolved)
+      statsKey = `${stats.mtimeMs}:${stats.size}`
+    } catch {
+      // The icon may still work for a path that exists but cannot be stat'ed.
+    }
+    return fileIconDataUrl(resolved, statsKey)
+  }
+
+  async diskSpace(rootId: unknown): Promise<DiskSpaceInfo> {
+    const rootPath = this.getRootPath(rootId)
+    const stats = await fs.statfs(rootPath)
+    const volumeName = path.basename(path.parse(rootPath).root) || path.basename(rootPath) || rootPath
+    return {
+      volumeName,
+      freeBytes: Number(stats.bavail) * Number(stats.bsize),
+      totalBytes: Number(stats.blocks) * Number(stats.bsize)
+    }
   }
 
   async requireDirectoryWithinRoot(rootPath: string, rawTarget: unknown): Promise<string> {
