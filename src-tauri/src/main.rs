@@ -20,8 +20,12 @@ fn main() {
             commands::open_root,
             commands::close_root,
             commands::recents,
+            commands::current_root,
             commands::list_children,
             commands::get_icon,
+            commands::node_details,
+            commands::reveal,
+            commands::open_path,
             commands::snapshot,
         ])
         .run(tauri::generate_context!())

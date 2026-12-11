@@ -211,6 +211,31 @@ impl RootRegistry {
             .ok_or_else(|| RootError::UnknownRoot(root_id.to_owned()))
     }
 
+    /// The root that launch should reopen: the persisted last root, but only
+    /// while it is attached. A closed root clears the pointer, so quitting
+    /// after a close does not reopen it on the next launch.
+    pub fn current(&self) -> Option<RootInfo> {
+        let last = self.store.last_root()?;
+        let (root_id, canonical) = self
+            .roots
+            .iter()
+            .find(|(_, path)| display_path(path) == last)?;
+        let last_opened_at = self
+            .store
+            .recents()
+            .into_iter()
+            .find(|entry| entry.path == last)
+            .map(|entry| entry.last_opened_at)
+            .unwrap_or(0);
+
+        Some(RootInfo {
+            root_id: root_id.clone(),
+            path: display_path(canonical),
+            name: display_name(canonical),
+            last_opened_at,
+        })
+    }
+
     /// Most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.store.recents()

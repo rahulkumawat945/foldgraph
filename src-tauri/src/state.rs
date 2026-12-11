@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::core::icons::{self, IconCache, IconKey};
+use crate::core::inspect::{self, NodeDetails};
 use crate::core::path_safety::{self, RootDir};
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
@@ -60,6 +61,11 @@ impl AppState {
         self.roots().recents()
     }
 
+    /// The root launch should reopen, or `None` after the user closed it.
+    pub fn current_root(&self) -> Option<RootInfo> {
+        self.roots().current()
+    }
+
     /// List one directory inside a root.
     pub fn list_children(&self, root_id: &str, dir: &str) -> Result<DirListing, String> {
         let root_path = self.root_path(root_id)?;
@@ -96,6 +102,37 @@ impl AppState {
         Ok(data_url)
     }
 
+    /// Inspector facts for one node. The leaf is not followed, so a symlink is
+    /// described as a link even when its target is outside the root.
+    pub fn node_details(&self, root_id: &str, path: &str) -> Result<NodeDetails, String> {
+        let root = self.root_dir(root_id, "node_details")?;
+        let target = root
+            .resolve_leaf(Path::new(path))
+            .map_err(|error| Self::command_error("node_details", error))?;
+        inspect::details(&target).map_err(|error| Self::command_error("node_details", error))
+    }
+
+    /// Ask the OS to reveal one node in the file manager. The link itself may
+    /// be revealed; following it is not required.
+    pub fn reveal(&self, root_id: &str, path: &str) -> Result<(), String> {
+        let root = self.root_dir(root_id, "reveal")?;
+        let target = root
+            .resolve_leaf(Path::new(path))
+            .map_err(|error| Self::command_error("reveal", error))?;
+        opener::reveal(&target).map_err(|error| Self::command_error("reveal", error))
+    }
+
+    /// Open one node with the OS default application. The target is resolved
+    /// through links and must stay inside the root, so an escaping symlink
+    /// cannot be opened through the app.
+    pub fn open_path(&self, root_id: &str, path: &str) -> Result<(), String> {
+        let root = self.root_dir(root_id, "open_path")?;
+        let target = root
+            .resolve_existing(Path::new(path))
+            .map_err(|error| Self::command_error("open_path", error))?;
+        opener::open(&target).map_err(|error| Self::command_error("open_path", error))
+    }
+
     /// Build a depth-capped snapshot for the agent seam.
     pub fn snapshot(&self, root_id: &str, depth: u8) -> Result<GraphSnapshot, String> {
         let root_path = self.root_path(root_id)?;
@@ -110,6 +147,11 @@ impl AppState {
         self.roots()
             .path(root_id)
             .map_err(|error| Self::command_error("root", error))
+    }
+
+    fn root_dir(&self, root_id: &str, context: &str) -> Result<RootDir, String> {
+        let root_path = self.root_path(root_id)?;
+        RootDir::new(&root_path).map_err(|error| Self::command_error(context, error))
     }
 
     fn roots(&self) -> MutexGuard<'_, RootRegistry> {

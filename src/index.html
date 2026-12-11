@@ -1,33 +1,200 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>FoldGraph</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <script src="theme-boot.js"></script>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <div class="app">
-      <!-- Overlay title bar: dragging is deferred until the window permission
-           for start_dragging is scoped; this scaffold grants only core:default. -->
-      <header class="titlebar">
-        <div class="titlebar__brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span class="brand-name">FoldGraph</span>
+    <div class="app-shell" id="app" data-view="welcome" data-inspector="closed">
+      <header class="toolbar" id="toolbar">
+        <div class="toolbar__left">
+          <button
+            type="button"
+            id="btn-sidebar"
+            class="pill pill--icon"
+            aria-label="Toggle Sidebar"
+            title="Toggle Sidebar"
+            data-icon="sidebar"
+            data-icon-size="16"
+          ></button>
+          <nav class="breadcrumb" aria-label="Breadcrumb">
+            <ol id="breadcrumb-list" class="breadcrumb__list"></ol>
+          </nav>
         </div>
-        <span class="titlebar__tag">Scaffold</span>
-        <div class="titlebar__spacer"></div>
+
+        <div class="toolbar__right">
+          <button type="button" id="btn-open" class="pill pill--labeled" title="Open Folder">
+            <span data-icon="folder-open" data-icon-size="15"></span>
+            <span>Open Folder</span>
+          </button>
+
+          <div class="segmented" role="group" aria-label="Visibility filters">
+            <button
+              type="button"
+              id="btn-files"
+              class="pill pill--icon segmented__button"
+              aria-label="Show files"
+              aria-pressed="false"
+              title="Show files"
+              data-icon="file"
+              data-icon-size="15"
+            ></button>
+            <span class="segmented__divider" aria-hidden="true"></span>
+            <button
+              type="button"
+              id="btn-hidden"
+              class="pill pill--icon segmented__button"
+              aria-label="Show hidden items"
+              aria-pressed="false"
+              title="Show hidden items"
+              data-icon="eye-off"
+              data-icon-size="15"
+            ></button>
+          </div>
+
+          <form class="search" id="search-form" role="search">
+            <span class="search__icon" data-icon="search" data-icon-size="14"></span>
+            <input
+              id="search-input"
+              type="search"
+              aria-label="Search files and folders"
+              placeholder="Search"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <span id="search-status" class="search__status" hidden></span>
+          </form>
+
+          <button
+            type="button"
+            id="btn-theme"
+            class="pill pill--icon"
+            aria-label="Switch appearance"
+            title="Switch appearance"
+          ></button>
+          <button
+            type="button"
+            id="btn-inspector"
+            class="pill pill--icon"
+            aria-label="Toggle Inspector"
+            aria-pressed="false"
+            title="Toggle Inspector"
+            data-icon="inspector"
+            data-icon-size="16"
+          ></button>
+        </div>
       </header>
 
-      <main class="workspace" id="workspace"></main>
+      <div class="workspace">
+        <aside class="sidebar" id="sidebar" aria-label="Finder Locations">
+          <section class="sidebar__section">
+            <h2 class="sidebar__heading">Location</h2>
+            <div id="sidebar-location"></div>
+          </section>
+          <section class="sidebar__section">
+            <h2 class="sidebar__heading">Recents</h2>
+            <div id="sidebar-recents"></div>
+          </section>
+          <footer class="sidebar__footer" id="sidebar-footer"></footer>
+        </aside>
 
-      <footer class="statusbar">
-        <span class="statusbar__item" id="status-message">Starting…</span>
-        <span class="statusbar__spacer"></span>
-        <span class="statusbar__item statusbar__item--mono" id="status-version"></span>
-        <span class="statusbar__item" id="status-platform"></span>
-      </footer>
+        <main class="viewport canvas-dot-grid" id="viewport">
+          <div class="world" id="world">
+            <svg class="edge-layer" id="edge-layer" aria-hidden="true"></svg>
+            <div class="groups-layer" id="groups-layer"></div>
+          </div>
+
+          <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+            <p class="welcome__eyebrow">Tauri 2 · Rust core · read-only M1</p>
+            <h1 class="welcome__title" id="welcome-title">FoldGraph</h1>
+            <p class="welcome__lede">
+              See a folder as an interactive graph. Fold branches, open folders,
+              and read the tree without touching a single file.
+            </p>
+            <div class="welcome__actions">
+              <button type="button" id="btn-open-welcome" class="button button--primary">
+                <span data-icon="folder-open" data-icon-size="15"></span>
+                <span>Open Folder…</span>
+              </button>
+            </div>
+            <p class="welcome__note" id="welcome-runtime" hidden></p>
+            <div class="welcome__recents" id="welcome-recents"></div>
+            <p class="welcome__note">
+              All filesystem access is Rust-side. The renderer only calls named
+              Tauri commands.
+            </p>
+          </section>
+
+          <div class="banner" id="banner" role="alert" hidden></div>
+
+          <div class="zoom-hud" id="zoom-hud" aria-label="Zoom and fit">
+            <button
+              type="button"
+              id="btn-zoom-out"
+              class="pill pill--icon"
+              aria-label="Zoom Out"
+              title="Zoom Out"
+              data-icon="minus"
+              data-icon-size="15"
+            ></button>
+            <span class="zoom-hud__label" id="zoom-label">100%</span>
+            <button
+              type="button"
+              id="btn-zoom-in"
+              class="pill pill--icon"
+              aria-label="Zoom In"
+              title="Zoom In"
+              data-icon="plus"
+              data-icon-size="15"
+            ></button>
+            <span class="zoom-hud__divider" aria-hidden="true"></span>
+            <button type="button" id="btn-fit" class="pill pill--labeled pill--small" title="Fit to View (⌘0)">
+              <span data-icon="fit" data-icon-size="14"></span>
+              <span>Fit</span>
+            </button>
+          </div>
+        </main>
+
+        <aside class="inspector" id="inspector" aria-label="File Inspector" hidden>
+          <div class="inspector__header">
+            <span class="inspector__title">Inspector</span>
+            <button
+              type="button"
+              id="btn-close-inspector"
+              class="pill pill--icon pill--small"
+              aria-label="Close Inspector"
+              title="Close Inspector"
+              data-icon="close"
+              data-icon-size="15"
+            ></button>
+          </div>
+          <div class="inspector__body" id="inspector-body"></div>
+          <div class="inspector__actions">
+            <button type="button" id="btn-reveal" class="button button--secondary" disabled>
+              <span data-icon="reveal" data-icon-size="14"></span>
+              <span id="btn-reveal-label">Reveal in Finder</span>
+            </button>
+            <button type="button" id="btn-open-item" class="button button--secondary" disabled>
+              <span data-icon="open" data-icon-size="14"></span>
+              <span id="btn-open-label">Open</span>
+            </button>
+            <button type="button" id="btn-copy" class="button button--secondary" disabled>
+              <span data-icon="copy" data-icon-size="14"></span>
+              <span id="btn-copy-label">Copy Path</span>
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      <div class="toast" id="toast" role="status" hidden>
+        <span class="toast__text" id="toast-text"></span>
+        <button type="button" class="toast__action" id="toast-action" hidden></button>
+      </div>
     </div>
 
     <script type="module" src="app.js"></script>
