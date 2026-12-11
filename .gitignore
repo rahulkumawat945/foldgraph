@@ -1,9 +1,22 @@
+# Dependencies
 node_modules/
+
+# Builds
 out/
 dist/
 release/
+
+# Tests
 coverage/
+
+# Logs
 *.log
+
+# OS / editor
 .DS_Store
+Thumbs.db
+.idea/
+
+# Local env
 .env
 .env.*
