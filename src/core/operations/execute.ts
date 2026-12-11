@@ -135,6 +135,15 @@ async function removeQuietly(context: ExecContext, targetPath: string): Promise<
   }
 }
 
+/**
+ * Remove an existing destination for an explicit "Replace" operation. Planner
+ * has already restricted this to a file or an empty folder; a failure here
+ * aborts the step before the source moves.
+ */
+async function removeDestination(context: ExecContext, targetPath: string): Promise<void> {
+  await withWindowsRetry(context, () => context.fs.rm(targetPath, { recursive: true, force: false }))
+}
+
 async function crossVolumeMove(context: ExecContext, source: string, destination: string): Promise<void> {
   try {
     await withWindowsRetry(context, () => context.fs.cp(source, destination, COPY_OPTIONS))
@@ -224,6 +233,11 @@ async function executeStep(context: ExecContext, step: PlannedStep): Promise<voi
     throw new OperationsError('INVALID_OPERATION', 'The plan step has no destination.', step.source)
   }
 
+  const overwrite = step.operation.op === 'move' || step.operation.op === 'copy' ? step.operation.overwrite === true : false
+  if (overwrite && (await pathExists(context, destination))) {
+    await removeDestination(context, destination)
+  }
+
   switch (step.operation.op) {
     case 'move':
       await moveEntry(context, step.source, destination)
@@ -284,7 +298,9 @@ async function validateFreshPlan(plan: OperationPlan, context: ExecContext): Pro
       }
     }
 
-    if (step.destination !== null && step.conflict !== 'case-only') {
+    const overwrite =
+      (step.operation.op === 'move' || step.operation.op === 'copy') && step.operation.overwrite === true
+    if (step.destination !== null && step.conflict !== 'case-only' && !overwrite) {
       if (await pathExists(context, step.destination)) {
         throw staleError(step.destination)
       }

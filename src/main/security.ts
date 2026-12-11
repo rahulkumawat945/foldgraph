@@ -1,3 +1,4 @@
+import { OperationsError } from '@core/operations'
 import type { IpcError, IpcErrorCode, IpcResult } from '@shared/types'
 
 export interface AllowedOrigins {
@@ -87,6 +88,12 @@ export function filesystemFailure(error: unknown, targetPath?: string): IpcFailu
 
 export function toIpcError(error: unknown): IpcError {
   if (error instanceof IpcFailure) {
+    return error.path === undefined
+      ? { code: error.code, message: error.message }
+      : { code: error.code, message: error.message, path: error.path }
+  }
+
+  if (error instanceof OperationsError) {
     return error.path === undefined
       ? { code: error.code, message: error.message }
       : { code: error.code, message: error.message, path: error.path }

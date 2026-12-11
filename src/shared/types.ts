@@ -86,6 +86,7 @@ export type IpcErrorCode =
   | 'SYMLINK_LOOP'
   | 'UNTRUSTED_SENDER'
   | 'INTERNAL_ERROR'
+  | OperationErrorCode
 
 /** Renderer-safe error. Never contains a stack trace or a raw Node error. */
 export interface IpcError {
@@ -157,42 +158,183 @@ export interface SettingsPatch {
   animations?: boolean
 }
 
-export type MenuCommand = 'open-folder' | 'fit-graph'
+export type MenuCommand = 'open-folder' | 'fit-graph' | 'undo' | 'redo'
 
 /*
- * Operation contract for M2/M3. No executor exists yet; the types are declared
- * now so later milestones extend rather than churn the renderer contract.
+ * Operation contract shared by the core engine, the main process and the
+ * renderer. Promoted from `src/core/operations/types.ts` when the engine was
+ * wired over IPC; `src/core` stays Electron-free because this module has no
+ * runtime dependencies.
+ *
+ * `destinationName` lets the conflict sheet resolve "Keep Both" without a
+ * second engine call: the move/copy keeps its source but lands under a new
+ * base name. `overwrite` is the explicit destructive "Replace" choice and is
+ * never set by default.
  */
 
 export type Operation =
-  | { kind: 'move'; sourcePath: string; destinationDir: string }
-  | { kind: 'copy'; sourcePath: string; destinationDir: string }
-  | { kind: 'rename'; sourcePath: string; newName: string }
-  | { kind: 'create-folder'; parentPath: string; name: string }
-  | { kind: 'trash'; targetPath: string }
+  | {
+      op: 'move'
+      source: string
+      destinationDir: string
+      destinationName?: string
+      overwrite?: boolean
+    }
+  | {
+      op: 'copy'
+      source: string
+      destinationDir: string
+      destinationName?: string
+      overwrite?: boolean
+    }
+  | { op: 'rename'; path: string; newName: string }
+  | { op: 'mkdir'; parentDir: string; name: string }
+  | { op: 'trash'; path: string }
 
-export type OperationKind = Operation['kind']
+export type OperationKind = Operation['op']
 
-export interface PlanConflict {
-  kind: 'exists' | 'case-only' | 'cross-volume' | 'invalid-name' | 'descendant'
-  message: string
-  blocking: boolean
-}
+export type ConflictKind = 'exists' | 'case-only' | 'cross-volume' | 'invalid-name'
 
-export interface PlannedOperation {
-  id: string
+export type Actor = 'user' | 'automation'
+
+/**
+ * One validated unit of a plan. `destination` is null for trash and for names
+ * that failed validation (the step is reported as a blocking conflict so the
+ * caller can re-plan with a corrected name).
+ */
+export interface PlannedStep {
   operation: Operation
-  sourcePath: string
-  destinationPath: string | null
-  conflicts: PlanConflict[]
+  source: string
+  destination: string | null
+  conflict: ConflictKind | null
+  warning?: string
 }
+
+/** Directory fingerprint used to detect a plan going stale between plan/apply. */
+export interface DirectorySnapshot {
+  path: string
+  mtimeMs: number
+  size: number
+}
+
+export const PLAN_TTL_MS = 5 * 60 * 1000
+export const MAX_PLANS = 20
 
 export interface OperationPlan {
-  id: string
+  planId: string
   rootId: string
-  actor: 'user' | 'automation'
-  operations: PlannedOperation[]
+  /** Absolute root the plan is bound to; never crosses into the renderer as fs. */
+  rootPath: string
+  actor: Actor
+  steps: PlannedStep[]
   warnings: string[]
-  createdAt: string
-  expiresAt: string
+  createdAt: number
+  expiresAt: number
+  /** One entry per affected directory, captured after validation. */
+  snapshot: DirectorySnapshot[]
+}
+
+export type OperationErrorCode =
+  | 'INVALID_OPERATION'
+  | 'INVALID_PATH'
+  | 'PATH_OUTSIDE_ROOT'
+  | 'SOURCE_NOT_FOUND'
+  | 'MOVE_INTO_DESCENDANT'
+  | 'NOT_A_DIRECTORY'
+  | 'PLAN_EXPIRED'
+  | 'PLAN_STALE'
+  | 'PLAN_NOT_FOUND'
+  | 'PLAN_CONFLICT'
+  | 'TREE_CHANGED'
+  | 'NOT_UNDONE'
+  | 'TRASH_UNAVAILABLE'
+  | 'EACCES'
+  | 'EPERM'
+  | 'EBUSY'
+  | 'ENOSPC'
+  | 'ENOTEMPTY'
+  | 'EEXIST'
+  | 'ENOENT'
+  | 'EXDEV'
+  | 'ENOTDIR'
+  | 'EIO'
+
+export interface OperationError {
+  code: OperationErrorCode
+  message: string
+  path?: string
+}
+
+export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
+
+export interface StepResult {
+  step: PlannedStep
+  status: StepStatus
+  error?: OperationError
+}
+
+export interface ApplyResult {
+  planId: string
+  completed: StepResult[]
+  failed: StepResult[]
+  /** Steps never attempted because `shouldStop()` returned true. */
+  skipped: StepResult[]
+  undoToken: string
+}
+
+export interface ProgressEvent {
+  step: PlannedStep
+  index: number
+  total: number
+  status: StepStatus
+  error?: OperationError
+}
+
+/** One reversible completed step, recorded in reverse order by undo. */
+export interface UndoEntry {
+  step: PlannedStep
+  completedAt: number
+}
+
+export interface UndoRecord {
+  token: string
+  rootId: string
+  rootPath: string
+  planId: string
+  actor: Actor
+  operations: Operation[]
+  entries: UndoEntry[]
+  createdAt: number
+  undoneAt?: number
+}
+
+export interface UndoResult {
+  token: string
+  completed: StepResult[]
+  failed: StepResult[]
+  skipped: StepResult[]
+}
+
+export type JournalAction = 'apply' | 'undo' | 'redo'
+export type JournalResult = 'success' | 'failure' | 'skipped'
+
+export interface JournalRecord {
+  timestamp: string
+  actor: Actor
+  action: JournalAction
+  planId: string
+  undoToken: string
+  operation: Operation
+  source: string
+  destination: string | null
+  result: JournalResult
+  error: OperationError | null
+}
+
+/** Input to `journal.append` / `appendMany`; the journal stamps `timestamp`. */
+export type JournalRecordInput = Omit<JournalRecord, 'timestamp'> & { timestamp?: string }
+
+export interface JournalQuery {
+  since?: string
+  limit?: number
 }

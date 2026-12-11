@@ -1,5 +1,5 @@
-import { memo, useMemo, type JSX } from 'react'
-import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type JSX } from 'react'
+import { Handle, Position, type Node as FlowNode, type NodeProps } from '@xyflow/react'
 import {
   ChevronRight,
   EyeOff,
@@ -11,9 +11,11 @@ import {
   Plus
 } from 'lucide-react'
 import type { GraphNode } from '@shared/types'
+import { setDragGhost } from '../lib/drag'
 import { matchesQuery } from '../state/model'
 import type { GroupModel } from '../state/model'
 import { useGraphStore } from '../state/store'
+import { useOperationStore } from '../state/operations'
 import { FileIcon } from './FileIcon'
 
 export interface BranchNodeData extends Record<string, unknown> {
@@ -23,7 +25,7 @@ export interface BranchNodeData extends Record<string, unknown> {
   isRoot: boolean
 }
 
-export type BranchNodeType = Node<BranchNodeData, 'branch'>
+export type BranchNodeType = FlowNode<BranchNodeData, 'branch'>
 
 function selectionSignatureFor(selection: ReadonlySet<string>, group: GroupModel): string {
   const parts: string[] = []
@@ -95,7 +97,18 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
   const select = useGraphStore((state) => state.select)
   const toggleFold = useGraphStore((state) => state.toggleFold)
   const toggleExpandFolder = useGraphStore((state) => state.toggleExpandFolder)
+  const expandFolder = useGraphStore((state) => state.expandFolder)
   const expanded = useGraphStore((state) => state.expanded)
+
+  const drag = useOperationStore((state) => state.drag)
+  const beginDrag = useOperationStore((state) => state.beginDrag)
+  const setDropTarget = useOperationStore((state) => state.setDropTarget)
+  const canDropOn = useOperationStore((state) => state.canDropOn)
+  const dropOnDirectory = useOperationStore((state) => state.dropOnDirectory)
+  const endDrag = useOperationStore((state) => state.endDrag)
+
+  const [springPath, setSpringPath] = useState<string | null>(null)
+  const springTimer = useRef<number | null>(null)
 
   const selectionSignature = useGraphStore((state) => selectionSignatureFor(state.selection, group))
   const selected = useMemo(() => new Set(selectionSignature.split('\n')), [selectionSignature])
@@ -103,9 +116,50 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
   const isGroupSelected = group.path === group.node.path && selected.has(group.path)
   const count = group.rows.length
 
+  const clearSpring = (): void => {
+    if (springTimer.current !== null) {
+      window.clearTimeout(springTimer.current)
+      springTimer.current = null
+    }
+    setSpringPath(null)
+  }
+
+  useEffect(
+    () => () => {
+      if (springTimer.current !== null) window.clearTimeout(springTimer.current)
+    },
+    []
+  )
+
+  const dragSourcesFor = (path: string): string[] => {
+    const state = useGraphStore.getState()
+    if (state.selection.has(path)) return [...state.selection]
+    state.select(path, 'single')
+    return [path]
+  }
+
+  const startDrag = (event: DragEvent<HTMLElement>, path: string, label: string): void => {
+    const sources = dragSourcesFor(path)
+    beginDrag(sources)
+    event.dataTransfer.effectAllowed = 'copyMove'
+    event.dataTransfer.setData('text/plain', sources.join('\n'))
+    setDragGhost(event.dataTransfer, sources.length > 1 ? `${sources.length} items` : label)
+    event.stopPropagation()
+  }
+
+  const leaveTarget = (event: DragEvent<HTMLElement>): void => {
+    const related = event.relatedTarget
+    if (related instanceof HTMLElement && event.currentTarget.contains(related)) return
+    setDropTarget(null)
+    if (event.currentTarget.getAttribute('data-spring') === 'true') clearSpring()
+  }
+
+  const groupDropClass =
+    drag?.over !== null && drag?.over?.kind === 'group' && drag.over.path === group.path ? ' branch-node--drop-target' : ''
+
   return (
     <div
-      className={`branch-node${group.folded ? ' branch-node--folded' : ''}${isRoot ? ' branch-node--root' : ''}`}
+      className={`branch-node${group.folded ? ' branch-node--folded' : ''}${isRoot ? ' branch-node--root' : ''}${groupDropClass}`}
       role="group"
       aria-label={`${group.node.name}, ${count} items`}
     >
@@ -118,9 +172,10 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
         isConnectable={false}
       />
       <div
-        className={`branch-node__header${isGroupSelected ? ' branch-node__header--selected' : ''}`}
+        className={`branch-node__header nodrag nopan${isGroupSelected ? ' branch-node__header--selected' : ''}`}
         role="button"
         tabIndex={0}
+        draggable
         aria-label={`${group.node.name}, ${count} items`}
         onClick={(event) => {
           event.stopPropagation()
@@ -131,6 +186,26 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
             event.preventDefault()
             select(group.path, 'single')
           }
+        }}
+        onDragStart={(event) => startDrag(event, group.path, group.node.name)}
+        onDragEnd={() => {
+          clearSpring()
+          endDrag()
+        }}
+        onDragOver={(event) => {
+          if (!canDropOn(group.path)) return
+          event.preventDefault()
+          event.stopPropagation()
+          event.dataTransfer.dropEffect = event.altKey ? 'copy' : 'move'
+          setDropTarget({ path: group.path, kind: 'group' })
+        }}
+        onDragLeave={leaveTarget}
+        onDrop={(event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          clearSpring()
+          const copy = event.altKey
+          void dropOnDirectory(group.path, copy)
         }}
       >
         <span className="branch-node__title">
@@ -166,12 +241,23 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
             const isExpanded = isFolder && expanded.has(row.path)
             const matches = search.length > 0 && matchesQuery(row.name, search)
             const dimmed = search.length > 0 && !matches
+            const isDropTarget = drag?.over?.kind === 'row' && drag.over.path === row.path
+            const springEligible =
+              isFolder &&
+              row.hasChildren &&
+              !isExpanded &&
+              !row.isPackage &&
+              row.error === undefined
             const classes = [
               'branch-row',
+              'nodrag',
+              'nopan',
               isSelected ? 'branch-row--selected' : '',
               !isSelected && isExpanded ? 'branch-row--expanded' : '',
               matches ? 'branch-row--match' : '',
-              dimmed ? 'branch-row--dimmed' : ''
+              dimmed ? 'branch-row--dimmed' : '',
+              isDropTarget ? 'branch-row--drop-target' : '',
+              springPath === row.path ? 'branch-row--spring' : ''
             ]
               .filter(Boolean)
               .join(' ')
@@ -181,9 +267,12 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
                 key={row.path}
                 className={classes}
                 role="treeitem"
+                tabIndex={0}
                 aria-selected={isSelected}
                 aria-expanded={isFolder && row.hasChildren ? isExpanded : undefined}
                 title={row.path}
+                draggable
+                data-spring={springPath === row.path ? 'true' : undefined}
                 onClick={(event) => {
                   event.stopPropagation()
                   select(
@@ -194,6 +283,37 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
                 onDoubleClick={(event) => {
                   event.stopPropagation()
                   if (isFolder && row.hasChildren) toggleExpandFolder(row.path)
+                }}
+                onDragStart={(event) => startDrag(event, row.path, row.name)}
+                onDragEnd={() => {
+                  clearSpring()
+                  endDrag()
+                }}
+                onDragOver={(event) => {
+                  if (!isFolder || !canDropOn(row.path)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  event.dataTransfer.dropEffect = event.altKey ? 'copy' : 'move'
+                  setDropTarget({ path: row.path, kind: 'row' })
+
+                  if (springEligible && springPath !== row.path) {
+                    clearSpring()
+                    setSpringPath(row.path)
+                    springTimer.current = window.setTimeout(() => {
+                      springTimer.current = null
+                      setSpringPath(null)
+                      void expandFolder(row.path)
+                    }, 600)
+                  }
+                }}
+                onDragLeave={leaveTarget}
+                onDrop={(event) => {
+                  if (!isFolder) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  clearSpring()
+                  const copy = event.altKey
+                  void dropOnDirectory(row.path, copy)
                 }}
               >
                 <span className="branch-row__main">

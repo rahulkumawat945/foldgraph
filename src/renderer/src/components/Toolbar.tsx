@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react'
 import {
+  FolderInput,
   FolderOpen,
   FoldVertical,
   Monitor,
@@ -18,6 +19,7 @@ import {
 import type { ThemeMode } from '@shared/types'
 import { findMatches } from '../state/model'
 import { useGraphStore } from '../state/store'
+import { useOperationStore } from '../state/operations'
 import { Breadcrumbs } from './Breadcrumbs'
 import { IconButton } from './IconButton'
 
@@ -54,6 +56,14 @@ export function Toolbar(): JSX.Element {
   const showHidden = useGraphStore((state) => state.showHidden)
   const animations = useGraphStore((state) => state.animations)
   const setSetting = useGraphStore((state) => state.setSetting)
+  const selectionSize = useGraphStore((state) => state.selection.size)
+
+  const undoStack = useOperationStore((state) => state.undoStack)
+  const redoStack = useOperationStore((state) => state.redoStack)
+  const undoLast = useOperationStore((state) => state.undoLast)
+  const redoLast = useOperationStore((state) => state.redoLast)
+  const moveSelectionTo = useOperationStore((state) => state.moveSelectionTo)
+  const phase = useOperationStore((state) => state.phase)
 
   const [optionsOpen, setOptionsOpen] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -104,9 +114,38 @@ export function Toolbar(): JSX.Element {
         </button>
 
         <div className="toolbar__group" role="group" aria-label="History">
-          <IconButton icon={Undo2} label="Undo (available with editing)" disabled />
-          <IconButton icon={Redo2} label="Redo (available with editing)" disabled />
+          <IconButton
+            icon={Undo2}
+            label="Undo (⌘Z)"
+            onClick={() => void undoLast()}
+            disabled={undoStack.length === 0 || phase !== 'idle'}
+          />
+          <IconButton
+            icon={Redo2}
+            label="Redo (⇧⌘Z)"
+            onClick={() => void redoLast()}
+            disabled={redoStack.length === 0 || phase !== 'idle'}
+          />
         </div>
+
+        {phase !== 'idle' && (
+          <span className="toolbar__status" role="status" aria-live="polite">
+            {phase === 'undoing'
+              ? 'Undoing…'
+              : phase === 'redoing'
+                ? 'Redoing…'
+                : phase === 'planning'
+                  ? 'Planning…'
+                  : 'Applying…'}
+          </span>
+        )}
+
+        <IconButton
+          icon={FolderInput}
+          label="Move selection to… (⌘⇧M)"
+          onClick={() => void moveSelectionTo()}
+          disabled={selectionSize === 0 || root === null || phase !== 'idle'}
+        />
 
         <div className="toolbar__group" role="group" aria-label="Graph layout">
           <IconButton icon={Network} label="Fit graph to window" onClick={requestFit} disabled={root === null} />

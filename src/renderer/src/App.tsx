@@ -1,11 +1,14 @@
 import { useEffect, type JSX } from 'react'
 import { AlertTriangle } from 'lucide-react'
+import { ConflictSheet } from './components/ConflictSheet'
 import { GraphCanvas } from './components/GraphCanvas'
 import { Inspector } from './components/Inspector'
+import { ProgressSheet } from './components/ProgressSheet'
 import { Sidebar } from './components/Sidebar'
 import { Toast } from './components/Toast'
 import { Toolbar } from './components/Toolbar'
 import { useGraphStore } from './state/store'
+import { useOperationStore } from './state/operations'
 
 export default function App(): JSX.Element {
   const bootstrap = useGraphStore((state) => state.bootstrap)
@@ -19,6 +22,9 @@ export default function App(): JSX.Element {
   const status = useGraphStore((state) => state.status)
   const error = useGraphStore((state) => state.error)
   const setError = useGraphStore((state) => state.setError)
+  const undoLast = useOperationStore((state) => state.undoLast)
+  const redoLast = useOperationStore((state) => state.redoLast)
+  const moveSelectionTo = useOperationStore((state) => state.moveSelectionTo)
 
   useEffect(() => {
     void bootstrap()
@@ -29,6 +35,8 @@ export default function App(): JSX.Element {
       window.branch.onCommand((command) => {
         if (command === 'open-folder') void chooseFolder()
         if (command === 'fit-graph') requestFit()
+        if (command === 'undo') void useOperationStore.getState().undoLast()
+        if (command === 'redo') void useOperationStore.getState().redoLast()
       }),
     [chooseFolder, requestFit]
   )
@@ -45,21 +53,50 @@ export default function App(): JSX.Element {
     document.documentElement.dataset['animations'] = animations ? 'on' : 'off'
   }, [animations])
 
+  useEffect(
+    () =>
+      window.branch.onOperationProgress((payload) => {
+        if (useGraphStore.getState().root?.id !== payload.rootId) return
+        useOperationStore.getState().handleProgress(payload.progress)
+      }),
+    []
+  )
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
       const target = event.target
-      if (
+      const typing =
         target instanceof HTMLElement &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-      ) {
-        return
+
+      const operations = useOperationStore.getState()
+      const sheetOpen = operations.conflict !== null
+      const modifier = event.metaKey || event.ctrlKey
+      if (modifier && !typing && !sheetOpen) {
+        if (event.key.toLowerCase() === 'z') {
+          event.preventDefault()
+          if (event.shiftKey) void redoLast()
+          else void undoLast()
+          return
+        }
+        if (event.key.toLowerCase() === 'y') {
+          event.preventDefault()
+          void redoLast()
+          return
+        }
+        if (event.shiftKey && event.key.toLowerCase() === 'm') {
+          event.preventDefault()
+          void moveSelectionTo()
+          return
+        }
       }
+
+      if (event.key !== 'Escape' || typing) return
       clearSelection()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [clearSelection])
+  }, [clearSelection, undoLast, redoLast, moveSelectionTo])
 
   return (
     <div className="app">
@@ -81,6 +118,8 @@ export default function App(): JSX.Element {
       )}
 
       <Toast />
+      <ConflictSheet />
+      <ProgressSheet />
     </div>
   )
 }
