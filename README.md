@@ -10,9 +10,21 @@ Renaming is a copy change plus packaging identifiers, not an architecture change
 
 ## Status
 
-Pre-scaffold. This repository is initialized so the delivery pipeline has a local git target while
-the remote repository is being prepared. When the remote is available it should be added as the
-project resource and this history pushed unchanged.
+M1.1 — the secure Electron shell. The app launches, opens a folder through the native picker,
+registers it as a root, and persists recents/last root. The graph canvas arrives in M1.4.
+
+```bash
+npm install
+npm run dev        # Electron window with the welcome state
+npm run typecheck
+npm run test
+npm run lint
+npm run build      # production bundle in out/
+```
+
+This repository is initialized so the delivery pipeline has a local git target while the remote
+repository is being prepared. When the remote is available it should be added as the project
+resource and this history pushed unchanged.
 
 ## Source material
 
