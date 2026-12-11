@@ -1,13 +1,6 @@
-# Dependencies
-node_modules/
-
-# Builds
-out/
-dist/
-release/
-
-# Tests
-coverage/
+# Rust / Tauri build output
+src-tauri/target/
+src-tauri/gen/
 
 # Logs
 *.log
