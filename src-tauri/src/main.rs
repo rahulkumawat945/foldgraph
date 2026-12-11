@@ -3,15 +3,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod core;
-mod state;
 
-use state::AppState;
+use foldgraph::state::AppState;
+use tauri::Manager;
 
 fn main() {
     tauri::Builder::default()
-        .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![commands::app_info])
+        .setup(|app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            app.manage(AppState::new(app_data_dir));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::pick_folder,
+            commands::open_root,
+            commands::close_root,
+            commands::recents,
+            commands::list_children,
+            commands::get_icon,
+            commands::snapshot,
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run the FoldGraph application");
 }

@@ -1,9 +1,14 @@
 //! Pure Rust core shared by the app and, later, the agent adapter.
 //!
 //! This module must not import `tauri`: scanning, planning, and filesystem
-//! operations stay testable and portable. Scanning lands with M1, the
-//! operation planner with M2/M3. For now the core only publishes the app's
-//! identity so the shell has one source of truth.
+//! operations stay testable and portable. M1 contributes the root registry,
+//! one-level scanning, path safety, and the icon cache; the operation planner
+//! lands with M2/M3.
+
+pub mod icons;
+pub mod path_safety;
+pub mod roots;
+pub mod scan;
 
 /// Display name of the application.
 pub const APP_NAME: &str = "FoldGraph";
