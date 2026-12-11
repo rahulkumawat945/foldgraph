@@ -92,11 +92,15 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `node_details(rootId, path)` *(async)* | Permissions, symlink target, size, modified time |
 | `reveal(rootId, path)` *(async)* | Reveal the link itself in Finder/Explorer |
 | `open_path(rootId, path)` *(async)* | Open a resolved in-root target |
-| `snapshot(rootId, depth)` *(async)* | Depth-capped snapshot for the future agent seam |
+| `snapshot(rootId, depth)` *(async)* | Depth-capped snapshot; child counts derive from collected children |
 
 Path rules: `resolve_leaf` canonicalizes the parent, keeps the last component un-followed, and
 proves containment for inspector/reveal. `open_path` uses `resolve_existing`, which follows links
 and rejects targets outside the root.
+
+Snapshots read each directory once: a folder's `childCount` is derived from the children already
+collected, and a folder at the snapshot depth limit reports an unknown count (`null`) instead of
+triggering a second listing.
 
 ## Layout
 

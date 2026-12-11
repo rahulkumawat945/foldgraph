@@ -40,20 +40,43 @@ impl AppState {
         let canonical = path_safety::canonical_directory(path.as_ref())
             .map_err(|error| Self::command_error("open_root", error))?;
 
-        let mut roots = self.roots();
-        let info = roots.open_canonical(canonical);
-        if let Err(error) = roots.persist() {
-            // Losing recents should not block opening a folder.
-            eprintln!("foldgraph open_root: could not save recents: {error}");
+        // Snapshot under the lock, write after it is released: filesystem I/O
+        // must never run while the registry mutex is held.
+        let (info, write) = {
+            let mut roots = self.roots();
+            let info = roots.open_canonical(canonical);
+            (info, roots.recents_write())
+        };
+        match write {
+            Ok(write) => {
+                if let Err(error) = write.write() {
+                    // Losing recents should not block opening a folder.
+                    eprintln!("foldgraph open_root: could not save recents: {error}");
+                }
+            }
+            Err(error) => eprintln!("foldgraph open_root: could not serialize recents: {error}"),
         }
         Ok(info)
     }
 
     /// Close an open root.
     pub fn close_root(&self, root_id: &str) -> Result<(), String> {
-        self.roots()
-            .close(root_id)
-            .map_err(|error| Self::command_error("close_root", error))
+        let write = {
+            let mut roots = self.roots();
+            roots
+                .close(root_id)
+                .map_err(|error| Self::command_error("close_root", error))?;
+            roots.recents_write()
+        };
+        match write {
+            Ok(write) => {
+                if let Err(error) = write.write() {
+                    eprintln!("foldgraph close_root: could not save recents: {error}");
+                }
+            }
+            Err(error) => eprintln!("foldgraph close_root: could not serialize recents: {error}"),
+        }
+        Ok(())
     }
 
     /// Recent roots, most recently opened first.
