@@ -231,6 +231,11 @@ async function loadListing(dir) {
  */
 async function activateRoot(root) {
   const previous = state.root;
+  // Opening a folder starts a fresh graph: drop any query so the input and
+  // match count never describe the previous root.
+  if (state.search || document.getElementById("search-input")?.value) {
+    clearSearch();
+  }
   busy = true;
   ui.setBusy(true);
   state.status = "Loading folder…";

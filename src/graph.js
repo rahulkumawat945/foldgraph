@@ -206,6 +206,7 @@ export function createGraphView(options) {
 
   // Icon loading: bounded concurrency, one cache, fallbacks never break a row.
   const iconCache = new Map();
+  const iconFailed = new Set();
   /** @type {Map<string, Set<HTMLImageElement>>} */
   const iconWaiters = new Map();
   const iconQueue = [];
@@ -219,6 +220,7 @@ export function createGraphView(options) {
       return;
     }
     image.src = fallbackIconUrl(isFolder);
+    if (iconFailed.has(path)) return;
     let waiters = iconWaiters.get(path);
     if (!waiters) {
       waiters = new Set();
@@ -246,7 +248,9 @@ export function createGraphView(options) {
           for (const image of iconWaiters.get(path) ?? []) image.src = url;
         })
         .catch(() => {
-          // The inline fallback is already in place.
+          // Keep the inline fallback and remember the failure so a structural
+          // rebuild does not queue the same doomed request again.
+          iconFailed.add(path);
         })
         .finally(() => {
           iconWaiters.delete(path);

@@ -131,16 +131,17 @@ export function truncateMiddle(name, max = 32) {
 export function kindLabel(node) {
   if (!node) return "—";
   const extension = extensionOf(node.name);
-  if (node.is_symlink) {
+  if (node.isSymlink) {
     return node.kind === "folder" ? "Symbolic Link to Folder" : "Symbolic Link";
   }
   if (node.kind === "folder") return "Folder";
-  if (node.is_package) {
+  if (node.isPackage) {
     return extension === "app" ? "Application" : "Package";
   }
   if (extension === "pdf") return "PDF Document";
   if (extension === "md") return "Markdown Document";
-  if (extension === "json") return "JSON Document";
+  if (extension === "json") return "JSON Configuration";
+  if (extension === "png") return "PNG Image";
   if (IMAGE_EXTENSIONS.has(extension)) return "Image";
   if (VIDEO_EXTENSIONS.has(extension)) return "Video";
   if (AUDIO_EXTENSIONS.has(extension)) return "Audio";
