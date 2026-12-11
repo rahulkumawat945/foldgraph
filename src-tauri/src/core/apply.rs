@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::time::Duration;
 
@@ -406,30 +406,81 @@ fn undo_step_for(step: &PlanStep) -> Option<UndoStep> {
 }
 
 /// Copy, verify, then trash the source. The source survives every failure
-/// before a successful verification.
+/// before a successful verification. If the source cannot be trashed after a
+/// verified copy, the copy is trashed again so the batch does not leave an
+/// untracked duplicate behind.
 pub(crate) fn transfer_item(
     source: &Path,
     destination: &Path,
     trash: &dyn TrashSink,
 ) -> Result<(), String> {
-    if let Err(error) = copy_tree(source, destination) {
-        remove_our_copy(destination);
-        return Err(error);
-    }
+    // `copy_tree` removes only the partial tree it created, and leaves an
+    // existing destination untouched.
+    copy_tree(source, destination)?;
 
     if let Err(error) = verify_tree(source, destination) {
-        remove_our_copy(destination);
+        // The copy above created this destination.
+        remove_created_tree(destination);
         return Err(error);
     }
 
-    trash.delete(source)
+    match trash.delete(source) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The move degraded to a copy. Trash the verified copy to restore
+            // the state the user had before apply.
+            match trash.delete(destination) {
+                Ok(()) => Err(format!(
+                    "{error}; the copy at {} was moved to Trash",
+                    destination.display()
+                )),
+                Err(cleanup_error) => Err(format!(
+                    "{error}; the copy at {} could not be moved to Trash: {cleanup_error}",
+                    destination.display()
+                )),
+            }
+        }
+    }
 }
 
 /// Recursively copy without following symlinks or overwriting anything.
+///
+/// The destination root is created exclusively (`create_dir`, `create_new`,
+/// or `symlink`), which doubles as the ownership proof: a failed create leaves
+/// the destination untouched, and a later failure removes exactly the tree
+/// this call created.
 pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
     let metadata =
         fs::symlink_metadata(source).map_err(|error| describe_io("cannot read", source, &error))?;
-    copy_entry(source, destination, &metadata)
+    let file_type = metadata.file_type();
+
+    if file_type.is_symlink() {
+        let target = fs::read_link(source)
+            .map_err(|error| describe_io("cannot read link", source, &error))?;
+        return create_symlink(source, &target, destination);
+    }
+
+    if file_type.is_dir() {
+        fs::create_dir(destination)
+            .map_err(|error| describe_io("cannot create folder", destination, &error))?;
+
+        if let Err(error) = copy_children(source, destination, &metadata) {
+            // `destination` did not exist before this call; its whole subtree
+            // was written here, so removing it cannot delete user data.
+            let _ = fs::remove_dir_all(destination);
+            return Err(error);
+        }
+        return Ok(());
+    }
+
+    if file_type.is_file() {
+        return copy_file(source, destination, &metadata);
+    }
+
+    Err(format!(
+        "cannot copy {}: unsupported file type",
+        source.display()
+    ))
 }
 
 fn copy_entry(source: &Path, destination: &Path, metadata: &fs::Metadata) -> Result<(), String> {
@@ -444,49 +495,67 @@ fn copy_entry(source: &Path, destination: &Path, metadata: &fs::Metadata) -> Res
     if file_type.is_dir() {
         fs::create_dir(destination)
             .map_err(|error| describe_io("cannot create folder", destination, &error))?;
-
-        let mut entries = fs::read_dir(source)
-            .map_err(|error| describe_io("cannot read", source, &error))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| describe_io("cannot read", source, &error))?;
-        entries.sort_by_key(|entry| entry.file_name());
-
-        for entry in entries {
-            let child_source = entry.path();
-            let child_destination = destination.join(entry.file_name());
-            let child_metadata = fs::symlink_metadata(&child_source)
-                .map_err(|error| describe_io("cannot read", &child_source, &error))?;
-            copy_entry(&child_source, &child_destination, &child_metadata)?;
-        }
-
-        let permissions = metadata.permissions();
-        let _ = fs::set_permissions(destination, permissions);
-        return Ok(());
+        return copy_children(source, destination, metadata);
     }
 
     if file_type.is_file() {
-        let mut reader =
-            fs::File::open(source).map_err(|error| describe_io("cannot read", source, &error))?;
-        let mut writer = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)
-            .map_err(|error| describe_io("cannot create", destination, &error))?;
-        io::copy(&mut reader, &mut writer)
-            .map_err(|error| describe_io("cannot copy to", destination, &error))?;
-        writer
-            .flush()
-            .map_err(|error| describe_io("cannot write", destination, &error))?;
-        drop(writer);
-        let permissions = metadata.permissions();
-        let _ = fs::set_permissions(destination, permissions);
-        return Ok(());
+        return copy_file(source, destination, metadata);
     }
 
     Err(format!(
         "cannot copy {}: unsupported file type",
         source.display()
     ))
+}
+
+fn copy_children(source: &Path, destination: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    let mut entries = fs::read_dir(source)
+        .map_err(|error| describe_io("cannot read", source, &error))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| describe_io("cannot read", source, &error))?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let child_source = entry.path();
+        let child_destination = destination.join(entry.file_name());
+        let child_metadata = fs::symlink_metadata(&child_source)
+            .map_err(|error| describe_io("cannot read", &child_source, &error))?;
+        copy_entry(&child_source, &child_destination, &child_metadata)?;
+    }
+
+    let permissions = metadata.permissions();
+    let _ = fs::set_permissions(destination, permissions);
+    Ok(())
+}
+
+fn copy_file(source: &Path, destination: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    let mut reader =
+        fs::File::open(source).map_err(|error| describe_io("cannot read", source, &error))?;
+    // `create_new` proves this call created the file and fails without
+    // touching an existing one.
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| describe_io("cannot create", destination, &error))?;
+    let copied = io::copy(&mut reader, &mut writer)
+        .map_err(|error| describe_io("cannot copy to", destination, &error))
+        .and_then(|_| {
+            writer
+                .flush()
+                .map_err(|error| describe_io("cannot write", destination, &error))
+        });
+    drop(writer);
+
+    if let Err(error) = copied {
+        // This call created the file; remove only its partial contents.
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+
+    let permissions = metadata.permissions();
+    let _ = fs::set_permissions(destination, permissions);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -596,8 +665,10 @@ fn entry_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     Ok(names)
 }
 
-/// Remove only a destination this batch created after a failed copy.
-fn remove_our_copy(destination: &Path) {
+/// Remove a tree this batch created. Callers must only call this immediately
+/// after the exclusive create that proves ownership; an arbitrary existing
+/// destination is never removed.
+fn remove_created_tree(destination: &Path) {
     let Ok(metadata) = fs::symlink_metadata(destination) else {
         return;
     };
@@ -615,11 +686,7 @@ pub(crate) fn rename_through_temporary(source: &Path, destination: &Path) -> Res
             source.display()
         )
     })?;
-    let name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = parent.join(format!(".{name}.foldgraph-tmp-{}", Uuid::new_v4()));
+    let temporary = temporary_name(parent);
 
     rename_with_retry(source, &temporary)
         .map_err(|error| describe_io("cannot rename", source, &error))?;
@@ -631,6 +698,20 @@ pub(crate) fn rename_through_temporary(source: &Path, destination: &Path) -> Res
             Err(describe_io("cannot rename", source, &error))
         }
     }
+}
+
+/// A short staging name. It must not include the destination name: a legal
+/// 250-byte name plus a suffix would exceed the 255-byte limit and make a
+/// case-only rename fail at apply time.
+fn temporary_name(parent: &Path) -> PathBuf {
+    for _ in 0..8 {
+        let suffix = Uuid::new_v4().simple().to_string();
+        let candidate = parent.join(format!(".fg-{}", &suffix[..16]));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    parent.join(format!(".fg-{}", Uuid::new_v4().simple()))
 }
 
 fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
@@ -657,4 +738,80 @@ fn is_windows_lock_error(error: &io::Error) -> bool {
 
 fn describe_io(action: &str, path: &Path, error: &io::Error) -> String {
     format!("{action} {}: {error}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "foldgraph-unit-{label}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&path).expect("create scratch dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn copy_tree_leaves_a_destination_it_did_not_create_alone() {
+        let scratch = Scratch::new("copy-ownership");
+        let source = scratch.path.join("source");
+        fs::create_dir(&source).expect("source dir");
+        fs::write(source.join("a.txt"), b"a").expect("source file");
+
+        let destination = scratch.path.join("destination");
+        fs::create_dir(&destination).expect("pre-existing destination");
+        fs::write(destination.join("keep.txt"), b"keep").expect("pre-existing file");
+
+        let error = copy_tree(&source, &destination).expect_err("destination already exists");
+        assert!(
+            error.contains("cannot create folder"),
+            "unexpected: {error}"
+        );
+        assert_eq!(
+            fs::read(destination.join("keep.txt")).expect("pre-existing file survives"),
+            b"keep"
+        );
+        assert!(!destination.join("a.txt").exists());
+    }
+
+    #[test]
+    fn rename_through_temporary_handles_a_long_name() {
+        let scratch = Scratch::new("long-rename");
+        let source_name = format!("{}.txt", "a".repeat(246));
+        let destination_name = format!("{}.TXT", "A".repeat(246));
+        let source = scratch.path.join(&source_name);
+        let destination = scratch.path.join(&destination_name);
+        fs::write(&source, b"long").expect("write source");
+
+        rename_through_temporary(&source, &destination).expect("rename a 250-byte name");
+
+        // Compare directory entries: `exists` is case-insensitive on APFS.
+        let names: Vec<String> = fs::read_dir(&scratch.path)
+            .expect("scratch entries")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec![destination_name.clone()]);
+        assert_eq!(fs::read(&destination).expect("renamed file"), b"long");
+    }
 }

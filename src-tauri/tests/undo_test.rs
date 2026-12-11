@@ -263,6 +263,68 @@ fn mkdir_undo_refuses_a_folder_that_is_no_longer_empty() {
 }
 
 #[test]
+fn retried_undo_runs_the_remaining_steps_newest_first() {
+    use foldgraph::core::plan::Strategy;
+    use foldgraph::core::undo::UndoStep;
+
+    let tree = TestDir::new("undo-retry-order");
+    let trash = FakeTrash::new();
+    tree.dir("d/e");
+    tree.file("d/e/blocker.txt", b"x");
+
+    // The record apply produces for "mkdir d, then mkdir d/e": both steps
+    // fail while `d/e` is non-empty, so both stay for the retry.
+    let record = UndoRecord {
+        token: "retry-token".to_owned(),
+        root_id: "root-1".to_owned(),
+        root_path: fs::canonicalize(tree.path()).expect("canonical root"),
+        created_at: NOW,
+        steps: vec![
+            UndoStep {
+                operation: Operation::Mkdir {
+                    parent_dir: text(tree.path()),
+                    name: "d".to_owned(),
+                },
+                source: std::path::PathBuf::new(),
+                destination: tree.path().join("d"),
+                strategy: Strategy::Mkdir,
+                identity: None,
+            },
+            UndoStep {
+                operation: Operation::Mkdir {
+                    parent_dir: text(&tree.path().join("d")),
+                    name: "e".to_owned(),
+                },
+                source: std::path::PathBuf::new(),
+                destination: tree.path().join("d/e"),
+                strategy: Strategy::Mkdir,
+                identity: None,
+            },
+        ],
+    };
+
+    let run = undo_batch(&tree, &record, &trash);
+    assert_eq!(run.failures.len(), 2);
+    assert_eq!(run.remaining.len(), 2);
+
+    fs::remove_file(tree.path().join("d/e/blocker.txt")).expect("clear the blocker");
+    let retry = UndoRecord {
+        token: record.token.clone(),
+        root_id: record.root_id.clone(),
+        root_path: record.root_path.clone(),
+        created_at: record.created_at,
+        steps: run.remaining,
+    };
+    let run = undo_batch(&tree, &retry, &trash);
+    assert!(
+        run.is_success(),
+        "the retry must remove `d/e` before `d`: {:?}",
+        run.failures
+    );
+    assert!(!tree.path().join("d").exists());
+}
+
+#[test]
 fn undo_keeps_the_token_with_remaining_steps_after_a_failure() {
     let tree = TestDir::new("undo-keep");
     tree.file("a.txt", b"a");
@@ -327,6 +389,47 @@ fn case_only_rename_undoes_back_through_a_temporary_name() {
     assert_eq!(
         fs::read(tree.path().join("case.txt")).expect("restored"),
         b"case"
+    );
+}
+
+#[test]
+fn long_case_only_rename_undoes_back_through_a_short_temporary_name() {
+    let tree = TestDir::new("undo-case-long");
+    let original = format!("{}.txt", "a".repeat(246));
+    let renamed = format!("{}.TXT", "A".repeat(246));
+    tree.file(&original, b"long");
+    let trash = FakeTrash::new();
+
+    let stored = plan(
+        &tree,
+        vec![Operation::Rename {
+            path: text(&tree.path().join(&original)),
+            new_name: renamed.clone(),
+        }],
+    );
+    let outcome = apply_plan(&tree, &stored, &trash);
+    assert_eq!(outcome.result.completed, 1);
+
+    let run = undo_batch(&tree, outcome.undo.as_ref().expect("undo record"), &trash);
+    assert!(
+        run.is_success(),
+        "undo must not exceed the name limit: {:?}",
+        run.failures
+    );
+    let names: Vec<String> = fs::read_dir(tree.path())
+        .expect("root entries")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec![original]);
+    assert_eq!(
+        fs::read(tree.path().join(format!("{}.txt", "a".repeat(246)))).expect("restored"),
+        b"long"
     );
 }
 

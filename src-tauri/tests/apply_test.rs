@@ -174,6 +174,50 @@ fn case_only_rename_uses_a_temporary_name() {
 }
 
 #[test]
+fn case_only_rename_handles_a_250_byte_name() {
+    let tree = TestDir::new("apply-case-long");
+    let original = format!("{}.txt", "a".repeat(246));
+    let renamed = format!("{}.TXT", "A".repeat(246));
+    tree.file(&original, b"long");
+    let trash = FakeTrash::new();
+
+    let stored = plan(
+        &tree,
+        vec![Operation::Rename {
+            path: text(&tree.path().join(&original)),
+            new_name: renamed.clone(),
+        }],
+        false,
+    );
+
+    let outcome = run(
+        &tree,
+        &stored,
+        &trash,
+        &AtomicBool::new(false),
+        &mut Vec::new(),
+    )
+    .expect("apply long case-only rename");
+    assert_eq!(outcome.result.completed, 1);
+    assert_eq!(outcome.result.failed, 0);
+    assert_eq!(
+        fs::read(tree.path().join(&renamed)).expect("renamed file"),
+        b"long"
+    );
+    let names: Vec<String> = fs::read_dir(tree.path())
+        .expect("root entries")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec![renamed]);
+}
+
+#[test]
 fn cross_volume_move_copies_verifies_then_trashes_the_source() {
     let tree = TestDir::new("apply-cross");
     tree.file("src/deep/one.txt", b"one");
@@ -216,7 +260,7 @@ fn cross_volume_move_copies_verifies_then_trashes_the_source() {
 }
 
 #[test]
-fn cross_volume_move_keeps_the_source_when_the_trash_step_fails() {
+fn cross_volume_move_keeps_the_source_and_trashes_the_copy_when_the_source_trash_fails() {
     let tree = TestDir::new("apply-cross-keep");
     tree.file("a.txt", b"a");
     tree.dir("target");
@@ -242,9 +286,20 @@ fn cross_volume_move_keeps_the_source_when_the_trash_step_fails() {
     .expect("apply completes with a per-item error");
     assert_eq!(outcome.result.failed, 1);
     assert_eq!(outcome.result.completed, 0);
-    assert!(tree.path().join("a.txt").exists(), "source is kept");
-    assert!(tree.path().join("target/a.txt").exists());
+    assert_eq!(
+        fs::read(tree.path().join("a.txt")).expect("source is kept"),
+        b"a"
+    );
+    assert!(
+        !tree.path().join("target/a.txt").exists(),
+        "the verified copy is trashed so no duplicate is left behind"
+    );
     assert!(outcome.result.undo_token.is_none());
+    assert_eq!(
+        trash.deleted(),
+        vec![tree.path().join("target/a.txt")],
+        "only the copy reached the trash"
+    );
 }
 
 #[cfg(unix)]
@@ -288,6 +343,52 @@ fn cross_volume_move_keeps_the_source_when_the_copy_fails() {
     assert!(
         !tree.path().join("target/locked").exists(),
         "partial copy removed"
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_copy_removes_only_the_partial_tree_it_created() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = TestDir::new("apply-copy-partial");
+    tree.file("src/one.txt", b"one");
+    tree.file("src/locked/secret.txt", b"secret");
+    tree.dir("target");
+    let locked = tree.path().join("src/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
+
+    // Running as root bypasses permissions; skip rather than fail.
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+        eprintln!("skipping partial-copy test: permissions are not enforced");
+        return;
+    }
+
+    let trash = FakeTrash::new();
+    let stored = plan(
+        &tree,
+        vec![Operation::Copy {
+            source: text(&tree.path().join("src")),
+            destination_dir: text(&tree.path().join("target")),
+        }],
+        false,
+    );
+
+    let outcome = run(
+        &tree,
+        &stored,
+        &trash,
+        &AtomicBool::new(false),
+        &mut Vec::new(),
+    )
+    .expect("apply completes with a per-item error");
+    assert_eq!(outcome.result.failed, 1);
+    assert!(tree.path().join("src/one.txt").exists(), "source is kept");
+    assert!(
+        !tree.path().join("target/src").exists(),
+        "the partial copy is removed instead of showing up as a conflict"
     );
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
 }

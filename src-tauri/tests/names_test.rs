@@ -98,6 +98,23 @@ fn windows_reserved_device_names_are_rejected_with_or_without_extension() {
 }
 
 #[test]
+fn windows_reserved_check_handles_non_ascii_names() {
+    // Four-byte strings whose third byte is inside a multi-byte character used
+    // to panic while checking the COM/LPT prefixes.
+    for name in ["abé", "aé1", "é", "COMé", "LPTé", "ñame", "日本"] {
+        let check = validate_name(name, Platform::Windows);
+        assert!(check.is_valid(), "Windows should allow {name:?}: {check:?}");
+    }
+    // The reserved forms next to them must still be rejected.
+    for name in ["COM1", "LPT9.txt"] {
+        assert!(
+            !validate_name(name, Platform::Windows).is_valid(),
+            "Windows should still reserve {name:?}"
+        );
+    }
+}
+
+#[test]
 fn macos_warns_about_colons_without_blocking() {
     let check = validate_name("a:b", Platform::MacOs);
     assert!(check.is_valid());

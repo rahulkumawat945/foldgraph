@@ -142,16 +142,12 @@ fn is_windows_reserved(name: &str) -> bool {
         return true;
     }
 
+    // Compare bytes: a non-ASCII stem can be four bytes long without its third
+    // byte being a character boundary, so slicing `upper` here would panic.
     let bytes = upper.as_bytes();
-    if bytes.len() == 4 {
-        let prefix = &upper[..3];
-        let digit = bytes[3];
-        if (prefix == "COM" || prefix == "LPT") && (b'1'..=b'9').contains(&digit) {
-            return true;
-        }
-    }
-
-    false
+    bytes.len() == 4
+        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
 }
 
 #[cfg(test)]
@@ -201,6 +197,15 @@ mod tests {
         }
         assert!(validate_name("COM0", Platform::Windows).is_valid());
         assert!(validate_name("CONSOLE", Platform::Windows).is_valid());
+    }
+
+    #[test]
+    fn windows_reserved_check_does_not_slice_inside_a_character() {
+        // Four-byte names whose third byte is inside a multi-byte character.
+        for name in ["abé", "aé1", "é", "COMé", "LPTé", "café ☕.txt"] {
+            let check = validate_name(name, Platform::Windows);
+            assert!(check.is_valid(), "Windows should allow {name:?}");
+        }
     }
 
     #[test]

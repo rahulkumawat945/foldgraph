@@ -109,6 +109,8 @@ pub struct UndoFailure {
 pub struct UndoRun {
     pub completed: u32,
     pub failures: Vec<UndoFailure>,
+    /// Failed steps in the record's forward order, so the next attempt still
+    /// reverses newest-first.
     pub remaining: Vec<UndoStep>,
 }
 
@@ -149,6 +151,11 @@ pub fn undo(root: &RootDir, record: &UndoRecord, trash: &dyn TrashSink) -> UndoR
             }
         }
     }
+
+    // The loop above runs newest-first, so `remaining` came out in reverse
+    // order. Store it forward to keep the record invariant: a retry reverses
+    // the list again and must still start with the newest step.
+    remaining.reverse();
 
     UndoRun {
         completed,
