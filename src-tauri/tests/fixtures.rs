@@ -8,7 +8,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use foldgraph::core::apply::TrashSink;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -164,4 +167,65 @@ pub fn build_many_tree(count: usize) -> TestDir {
         tree.file(&format!("many/file-{index:04}.txt"), b"x");
     }
     tree
+}
+
+/// A trash sink that moves items into its own temp directory and can be told
+/// to fail for specific paths. Tests never touch the real user Trash.
+pub struct FakeTrash {
+    root: TestDir,
+    failures: Mutex<std::collections::HashSet<PathBuf>>,
+    deleted: Mutex<Vec<PathBuf>>,
+}
+
+impl Default for FakeTrash {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeTrash {
+    pub fn new() -> Self {
+        Self {
+            root: TestDir::new("trash"),
+            failures: Mutex::new(std::collections::HashSet::new()),
+            deleted: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn fail_on(&self, path: &Path) {
+        self.failures
+            .lock()
+            .expect("lock failures")
+            .insert(path.to_path_buf());
+    }
+
+    pub fn deleted(&self) -> Vec<PathBuf> {
+        self.deleted.lock().expect("lock deleted").clone()
+    }
+
+    fn target_for(&self, path: &Path) -> PathBuf {
+        let index = self.deleted.lock().expect("lock deleted").len();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".to_owned());
+        self.root.path().join(format!("{index:04}-{name}"))
+    }
+}
+
+impl TrashSink for FakeTrash {
+    fn delete(&self, path: &Path) -> Result<(), String> {
+        if self.failures.lock().expect("lock failures").contains(path) {
+            return Err(format!("fake trash refused {}", path.display()));
+        }
+
+        let target = self.target_for(path);
+        fs::rename(path, &target)
+            .map_err(|error| format!("fake trash cannot move {}: {error}", path.display()))?;
+        self.deleted
+            .lock()
+            .expect("lock deleted")
+            .push(path.to_path_buf());
+        Ok(())
+    }
 }
