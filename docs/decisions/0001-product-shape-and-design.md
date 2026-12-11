@@ -66,20 +66,23 @@ sidebar footer instead.
 ### D4. Theme tokens
 
 The mock is built with Tailwind for prototyping, but the app uses plain CSS variables. The palette
-is lifted verbatim from the mock's Tailwind config and exposed as semantic tokens:
+is lifted verbatim from the mock's Tailwind config and exposed as semantic tokens. Revision 2
+(December 12, 2026) moves the palette to macOS system colors and adds the pill/inset chrome pass:
 
-Light: surface `#F9F9FF`, container-lowest `#FFFFFF`, container-low `#F1F3FE`,
-container `#ECEDF9`, container-high `#E6E8F3`, container-highest `#E0E2ED`,
-on-surface `#181C23`, on-surface-variant `#414755`, outline `#717786`,
-outline-variant `#C1C6D7`, primary `#0058BC`, primary-container `#0070EB`, accent `#007AFF`.
+Light: surface `#F8F8FA`, container-lowest `#FFFFFF`, container-low `#F3F3F5`,
+container `#ECECEE`, container-high `#E5E5EA`, container-highest `#DCDCE0`,
+on-surface `#1D1D1F`, on-surface-variant `#636366`, outline `#8E8E93`,
+outline-variant `#DFDFE3`, primary `#0058BC`, primary-container `#007AFF`, accent `#007AFF`.
 
-Dark: surface `#10131B`, container-lowest `#0B0E16`, container-low `#181C23`,
-container `#1C2028`, container-high `#272A32`, container-highest `#31353D`,
-on-surface `#E0E2ED`, on-surface-variant `#C1C6D7`, outline `#8B90A0`,
-outline-variant `#414755`, primary `#ADC6FF`, primary-container `#4B8EFF`, accent `#007AFF`.
+Dark: surface `#1C1C1E`, container-lowest `#161618`, container-low `#242426`,
+container `#2C2C2E`, container-high `#343436`, container-highest `#3E3E42`,
+on-surface `#F5F5F7`, on-surface-variant `#A1A1A6`, outline `#8E8E93`,
+outline-variant `#38383A`, primary `#66B2FF`, primary-container `#0A84FF`, accent `#0A84FF`.
 
-Radii: 4 / 5 / 6 / 8 / 10 px. Spacing grid: 4 px. Type: 15/600, 13/600, 13/400, 12/500,
-11/500, 11 mono.
+Chrome: pill-shaped toolbar controls, a floating inset sidebar, `rounded-lg` group cards,
+inset row padding with 4 px gaps, and layered macOS shadows (`finder-shadow`, `mac-pill`,
+`mac-sidebar-shadow`, `menu-shadow`). Radii: 4 / 6 / 8 px plus full pills. Spacing grid: 4 px.
+Type: 15/600, 13/600, 13/400, 12/500, 11/500, 11 mono.
 
 Theme follows the OS by default (`nativeTheme`), with a manual light/dark/system override stored in
 settings. No colors are hardcoded in components; everything reads a variable.
