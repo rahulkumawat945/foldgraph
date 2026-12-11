@@ -115,4 +115,30 @@ describe('OperationsService', () => {
       service.plan('root-1', [{ op: 'move', source: tree.alpha, destinationDir: tree.deep }])
     ).rejects.toMatchObject({ code: 'MOVE_INTO_DESCENDANT' })
   })
+
+  it('refuses to undo a created folder after content was added', async () => {
+    const plan = await service.plan('root-1', [
+      { op: 'mkdir', parentDir: tree.root, name: 'new-folder' }
+    ])
+    const applied = await service.apply('root-1', plan.planId)
+    expect(applied.failed).toHaveLength(0)
+    const created = path.join(tree.root, 'new-folder')
+    expect(await exists(created)).toBe(true)
+
+    await fs.writeFile(path.join(created, 'note.txt'), 'keep', 'utf8')
+    const undone = await service.undo('root-1', applied.undoToken)
+    expect(undone.failed).toHaveLength(1)
+    expect(undone.failed[0].error?.code).toBe('ENOTEMPTY')
+    expect(await exists(path.join(created, 'note.txt'))).toBe(true)
+  })
+
+  it('never puts a trash-only batch on the undo stack', async () => {
+    const plan = await service.plan('root-1', [{ op: 'trash', path: tree.visibleFile }])
+    const applied = await service.apply('root-1', plan.planId)
+    expect(applied.completed).toHaveLength(1)
+    expect(await exists(tree.visibleFile)).toBe(false)
+    await expect(service.undo('root-1', applied.undoToken)).rejects.toMatchObject({
+      code: 'PLAN_NOT_FOUND'
+    })
+  })
 })

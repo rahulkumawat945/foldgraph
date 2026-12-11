@@ -21,6 +21,8 @@ export interface GraphViewInput {
   loading: Record<string, boolean>
   errors: Record<string, IpcError>
   totals: Record<string, DirectoryTotals>
+  /** A pending (not yet on disk) folder row in one group. */
+  pendingFolder?: { parentDir: string; name: string } | null
 }
 
 export type SyntheticRow = 'empty' | 'loading' | 'error' | 'truncated'
@@ -37,7 +39,9 @@ export interface GroupModel {
   /** A non-item row rendered after the rows: empty, loading, error, or limit note. */
   synthetic: SyntheticRow | null
   syntheticTotal?: number
-  /** Rows rendered in the body, including the synthetic row. */
+  /** Name of a pending new-folder row, when this group owns one. */
+  pendingName: string | null
+  /** Rows rendered in the body, including the synthetic and pending rows. */
   rowCount: number
   folded: boolean
 }
@@ -68,7 +72,9 @@ export function collectVisibleGroups(input: GraphViewInput): GroupModel[] {
     const folded = input.folded.has(node.path)
     const childIds = folded ? [] : (input.childrenByDir[node.path] ?? [])
     const rows = childIds.map((id) => input.nodes[id]).filter((entry): entry is GraphNode => entry !== undefined)
-    const synthetic = folded ? null : syntheticRowFor(node.path, input, rows.length)
+    const pendingName =
+      !folded && input.pendingFolder?.parentDir === node.path ? input.pendingFolder.name : null
+    const synthetic = folded || pendingName !== null ? null : syntheticRowFor(node.path, input, rows.length)
 
     groups.push({
       path: node.path,
@@ -79,7 +85,8 @@ export function collectVisibleGroups(input: GraphViewInput): GroupModel[] {
       rows,
       synthetic,
       ...(synthetic === 'truncated' ? { syntheticTotal: input.totals[node.path]?.total } : {}),
-      rowCount: folded ? 0 : rows.length + (synthetic === null ? 0 : 1),
+      pendingName,
+      rowCount: folded ? 0 : rows.length + (synthetic === null ? 0 : 1) + (pendingName === null ? 0 : 1),
       folded
     })
 

@@ -10,29 +10,42 @@ export function Toast(): JSX.Element | null {
 
   useEffect(() => {
     if (toast === null) return
-    const timeout = toast.action === undefined ? 4_000 : 6_000
+    const timeout = toast.actions === undefined ? 4_000 : 6_000
     const timer = window.setTimeout(() => dismissToast(toast.token), timeout)
     return () => window.clearTimeout(timer)
   }, [toast, dismissToast])
 
   if (toast === null) return null
 
-  const runAction = (): void => {
+  const runAction = (kind: string): void => {
     dismissToast(toast.token)
-    if (toast.action?.kind === 'undo') {
+    if (kind === 'undo') {
       void undoLast()
-    } else if (toast.action?.kind === 'review' && progress !== null) {
+    } else if (kind === 'review' && progress !== null) {
       useOperationStore.setState({ progress: { ...progress, visible: true } })
+    } else if (kind === 'open-trash') {
+      void window.branch.openTrash()
+    } else if (kind === 'reveal-trash') {
+      void window.branch.revealTrash()
     }
   }
 
   return (
     <div className="toast" role="status">
       <span className="toast__message">{toast.message}</span>
-      {toast.action !== undefined && (
-        <button type="button" className="toast__action" onClick={runAction}>
-          {toast.action.label}
-        </button>
+      {toast.actions !== undefined && (
+        <span className="toast__actions">
+          {toast.actions.map((action) => (
+            <button
+              key={action.kind}
+              type="button"
+              className="toast__action"
+              onClick={() => runAction(action.kind)}
+            >
+              {action.label}
+            </button>
+          ))}
+        </span>
       )}
     </div>
   )

@@ -138,6 +138,29 @@ describe('collectVisibleGroups', () => {
     expect(groups[1]?.syntheticTotal).toBe(900)
     expect(groups[1]?.rowCount).toBe(3)
   })
+
+  it('renders a pending new-folder row and suppresses the empty note', () => {
+    const groups = collectVisibleGroups(
+      input({
+        expanded: new Set(['/r/a']),
+        pendingFolder: { parentDir: '/r/a', name: 'untitled folder' }
+      })
+    )
+    const group = groups.find((entry) => entry.path === '/r/a')
+    expect(group?.pendingName).toBe('untitled folder')
+    expect(group?.synthetic).toBeNull()
+    expect(group?.rowCount).toBe(3)
+
+    const empty = collectVisibleGroups(
+      input({
+        expanded: new Set(['/r/a', '/r/a/b']),
+        pendingFolder: { parentDir: '/r/a/b', name: 'untitled folder' }
+      })
+    ).find((entry) => entry.path === '/r/a/b')
+    expect(empty?.synthetic).toBeNull()
+    expect(empty?.pendingName).toBe('untitled folder')
+    expect(empty?.rowCount).toBe(1)
+  })
 })
 
 describe('rangeWithinSiblings', () => {

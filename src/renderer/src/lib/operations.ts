@@ -43,15 +43,17 @@ export function destinationDirectoryFor(
 }
 
 /**
- * Replace is destructive. The engine independently enforces "file or empty
- * folder"; the UI uses the loaded graph node to hide the choice when it knows a
- * folder has children.
+ * Replace is destructive and acts on the destination, not the source. The
+ * engine independently enforces "file or empty folder"; the UI uses the loaded
+ * graph node for the destination to hide the choice when it knows that folder
+ * has children. A destination the graph has not loaded stays ineligible.
  */
 export function canReplaceStep(step: PlannedStep, nodes: Record<string, GraphNode>): boolean {
   if (step.conflict !== 'exists') return false
   const operation = step.operation
   if (operation.op !== 'move' && operation.op !== 'copy') return false
-  const node = nodes[step.source]
+  if (step.destination === null) return false
+  const node = nodes[step.destination]
   if (node === undefined) return false
   if (node.kind === 'file') return true
   return node.kind === 'folder' && !node.hasChildren

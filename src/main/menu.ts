@@ -60,10 +60,14 @@ export function installApplicationMenu(options: { isDevelopment: boolean }): voi
           click: () => sendCommand('redo')
         },
         { type: 'separator' as const },
-        { role: 'cut' as const },
-        { role: 'copy' as const },
-        { role: 'paste' as const },
-        { role: 'selectAll' as const }
+        // Keep the native editing roles but do not register their
+        // accelerators with the OS menu: the renderer needs the keydown to
+        // distinguish a canvas file copy/paste from editing a text field.
+        // Chromium still provides native clipboard editing inside inputs.
+        { role: 'cut' as const, registerAccelerator: false },
+        { role: 'copy' as const, registerAccelerator: false },
+        { role: 'paste' as const, registerAccelerator: false },
+        { role: 'selectAll' as const, registerAccelerator: false }
       ]
     },
     {

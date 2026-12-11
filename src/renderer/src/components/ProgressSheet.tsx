@@ -89,6 +89,11 @@ export function ProgressSheet(): JSX.Element | null {
                 <span className="progress-row__error">
                   <code>{item.error.code}</code>
                   <span>{item.error.message}</span>
+                  {item.error.path !== undefined && (
+                    <code className="progress-row__path" title={item.error.path}>
+                      {item.error.path}
+                    </code>
+                  )}
                   <button
                     type="button"
                     className="progress-row__copy"

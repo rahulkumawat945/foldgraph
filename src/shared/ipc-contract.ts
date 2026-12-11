@@ -15,6 +15,7 @@ import type {
   SettingsPatch,
   StartupSettings,
   StartupState,
+  TrashInfo,
   UndoResult
 } from './types'
 
@@ -27,8 +28,12 @@ export const IPC = {
   icon: 'roots:icon',
   diskSpace: 'roots:disk-space',
   revealItem: 'items:reveal',
+  openItem: 'items:open',
   copyPath: 'items:copy-path',
   copyText: 'app:copy-text',
+  trashInfo: 'trash:info',
+  openTrash: 'trash:open',
+  revealTrash: 'trash:reveal',
   recents: 'roots:recents',
   clearRecents: 'roots:clear-recents',
   updateSettings: 'settings:update',
@@ -40,7 +45,7 @@ export const IPC = {
   redoOperations: 'operations:redo',
   journalOperations: 'operations:journal',
   cancelOperations: 'operations:cancel',
-  pickMoveDestination: 'operations:pick-destination',
+  pickDestination: 'operations:pick-destination',
   operationProgress: 'operations:progress'
 } as const
 
@@ -98,6 +103,11 @@ export interface CancelOperationsRequest {
   rootId: string
 }
 
+export interface PickDestinationRequest {
+  rootId: string
+  mode: 'move' | 'copy'
+}
+
 /** Progress is broadcast on a channel rather than returned from `apply`. */
 export interface OperationProgressEvent {
   rootId: string
@@ -119,8 +129,12 @@ export interface BranchApi {
   icon(rootId: string, path: string): Promise<IpcResult<string>>
   diskSpace(rootId: string): Promise<IpcResult<DiskSpaceInfo>>
   revealItem(rootId: string, path: string): Promise<IpcResult<null>>
+  openItem(rootId: string, path: string): Promise<IpcResult<null>>
   copyPath(rootId: string, path: string): Promise<IpcResult<null>>
   copyText(text: string): Promise<IpcResult<null>>
+  trashInfo(): Promise<IpcResult<TrashInfo>>
+  openTrash(): Promise<IpcResult<null>>
+  revealTrash(): Promise<IpcResult<null>>
   updateSettings(patch: SettingsPatch): Promise<IpcResult<StartupSettings>>
   recents(): Promise<IpcResult<RecentRoot[]>>
   clearRecents(): Promise<IpcResult<null>>
@@ -137,7 +151,7 @@ export interface BranchApi {
   journal(request: JournalOperationsRequest): Promise<IpcResult<JournalRecord[]>>
   /** Stop the current batch after the in-flight item. */
   cancel(rootId: string): Promise<IpcResult<null>>
-  /** Native folder picker restricted to the open root (Move To…). */
-  pickMoveDestination(rootId: string): Promise<IpcResult<string | null>>
+  /** Native folder picker restricted to the open root (Move To…/Copy To…). */
+  pickDestination(rootId: string, mode: 'move' | 'copy'): Promise<IpcResult<string | null>>
   onOperationProgress(callback: (event: OperationProgressEvent) => void): () => void
 }

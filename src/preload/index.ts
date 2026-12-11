@@ -30,8 +30,12 @@ const api: BranchApi = {
   icon: (rootId, path) => ipcRenderer.invoke(IPC.icon, { rootId, path } satisfies ItemRequest),
   diskSpace: (rootId) => ipcRenderer.invoke(IPC.diskSpace, { rootId }),
   revealItem: (rootId, path) => ipcRenderer.invoke(IPC.revealItem, { rootId, path } satisfies ItemRequest),
+  openItem: (rootId, path) => ipcRenderer.invoke(IPC.openItem, { rootId, path } satisfies ItemRequest),
   copyPath: (rootId, path) => ipcRenderer.invoke(IPC.copyPath, { rootId, path } satisfies ItemRequest),
   copyText: (text) => ipcRenderer.invoke(IPC.copyText, { text }),
+  trashInfo: () => ipcRenderer.invoke(IPC.trashInfo),
+  openTrash: () => ipcRenderer.invoke(IPC.openTrash),
+  revealTrash: () => ipcRenderer.invoke(IPC.revealTrash),
   updateSettings: (patch: SettingsPatch) => ipcRenderer.invoke(IPC.updateSettings, patch),
   recents: () => ipcRenderer.invoke(IPC.recents),
   clearRecents: () => ipcRenderer.invoke(IPC.clearRecents),
@@ -42,7 +46,7 @@ const api: BranchApi = {
   redo: (request: UndoOperationsRequest) => ipcRenderer.invoke(IPC.redoOperations, request),
   journal: (request: JournalOperationsRequest) => ipcRenderer.invoke(IPC.journalOperations, request),
   cancel: (rootId) => ipcRenderer.invoke(IPC.cancelOperations, { rootId }),
-  pickMoveDestination: (rootId) => ipcRenderer.invoke(IPC.pickMoveDestination, { rootId }),
+  pickDestination: (rootId, mode) => ipcRenderer.invoke(IPC.pickDestination, { rootId, mode }),
   onOperationProgress: (callback) => {
     const listener = (_event: IpcRendererEvent, payload: OperationProgressEvent): void => callback(payload)
     ipcRenderer.on(IPC.operationProgress, listener)

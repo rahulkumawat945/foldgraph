@@ -163,33 +163,69 @@ describe('conflict resolution helpers', () => {
     ])
   })
 
-  it('only offers Replace for files and empty folders', () => {
+  it('offers Replace for the destination item, in both directions', () => {
     const nodes: Record<string, GraphNode> = {
-      '/root/source/report.txt': node('/root/source/report.txt', 'file'),
+      '/root/target/report.txt': node('/root/target/report.txt', 'file'),
+      '/root/target/full': node('/root/target/full', 'folder', true),
+      '/root/target/empty': node('/root/target/empty', 'folder', false),
       '/root/source/full': node('/root/source/full', 'folder', true),
       '/root/source/empty': node('/root/source/empty', 'folder', false)
     }
+
+    // Destination is a file: replace is offered even when the source is a
+    // non-empty folder (the old lookup used the source and hid this).
     expect(canReplaceStep(moveStep, nodes)).toBe(true)
     expect(
       canReplaceStep(
         step({
           source: '/root/source/full',
+          destination: '/root/target/report.txt',
           operation: { op: 'move', source: '/root/source/full', destinationDir: '/root/target' },
           conflict: 'exists'
         }),
         nodes
       )
-    ).toBe(false)
+    ).toBe(true)
+
+    // Destination is a non-empty folder: replace is hidden even when the
+    // source is a file (the old lookup offered it and the engine refused).
     expect(
       canReplaceStep(
         step({
-          source: '/root/source/empty',
-          operation: { op: 'move', source: '/root/source/empty', destinationDir: '/root/target' },
+          source: '/root/source/report.txt',
+          destination: '/root/target/full',
+          operation: { op: 'move', source: '/root/source/report.txt', destinationDir: '/root/target' },
+          conflict: 'exists'
+        }),
+        nodes
+      )
+    ).toBe(false)
+
+    // Destination is an empty folder: replace is offered.
+    expect(
+      canReplaceStep(
+        step({
+          source: '/root/source/report.txt',
+          destination: '/root/target/empty',
+          operation: { op: 'move', source: '/root/source/report.txt', destinationDir: '/root/target' },
           conflict: 'exists'
         }),
         nodes
       )
     ).toBe(true)
+
+    // A destination the graph has not loaded stays ineligible.
+    expect(
+      canReplaceStep(
+        step({
+          source: '/root/source/report.txt',
+          destination: '/root/target/unloaded',
+          operation: { op: 'move', source: '/root/source/report.txt', destinationDir: '/root/target' },
+          conflict: 'exists'
+        }),
+        nodes
+      )
+    ).toBe(false)
   })
 
   it('derives the planned destination name and reports outcome text', () => {

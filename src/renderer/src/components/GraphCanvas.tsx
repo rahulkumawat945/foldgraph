@@ -18,6 +18,7 @@ import '@xyflow/react/dist/style.css'
 import { layoutBranchGroups } from '@core/layout'
 import { collectVisibleGroups, findMatches, selectionPathTargets } from '../state/model'
 import { useGraphStore } from '../state/store'
+import { useContextMenuStore } from '../state/context-menu-store'
 import { BranchEdge, type BranchEdgeType } from './BranchEdge'
 import { BranchNode, type BranchNodeType } from './BranchNode'
 import { EmptyState } from './EmptyState'
@@ -105,6 +106,7 @@ function GraphCanvasInner(): JSX.Element {
   const loaded = useGraphStore((state) => state.loaded)
   const loading = useGraphStore((state) => state.loading)
   const errors = useGraphStore((state) => state.errors)
+  const pendingFolder = useGraphStore((state) => state.pendingFolder)
   const search = useGraphStore((state) => state.search)
   const primary = useGraphStore((state) => state.primary)
   const animations = useGraphStore((state) => state.animations)
@@ -134,9 +136,10 @@ function GraphCanvasInner(): JSX.Element {
         loaded,
         loading,
         errors,
-        totals
+        totals,
+        pendingFolder
       }),
-    [rootPath, nodesById, childrenByDir, expanded, folded, loaded, loading, errors, totals]
+    [rootPath, nodesById, childrenByDir, expanded, folded, loaded, loading, errors, totals, pendingFolder]
   )
 
   const layout = useMemo(
@@ -237,7 +240,16 @@ function GraphCanvasInner(): JSX.Element {
 
   return (
     <CanvasShell>
-      <div className={`graph-flow${overview ? ' graph-flow--overview' : ''}`}>
+      <div className={`graph-flow${overview ? ' graph-flow--overview' : ''}`}
+        onContextMenu={(event) => {
+          const target = event.target
+          if (!(target instanceof HTMLElement)) return
+          if (target.closest('.react-flow__pane') === null) return
+          event.preventDefault()
+          useGraphStore.getState().clearSelection()
+          useContextMenuStore.getState().openAt({ path: null, kind: 'pane' }, event.clientX, event.clientY)
+        }}
+      >
         <ReactFlow<BranchNodeType, BranchEdgeType>
           nodes={nodes}
           edges={edges}

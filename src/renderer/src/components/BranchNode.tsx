@@ -1,8 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type JSX } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type JSX, type MouseEvent } from 'react'
 import { Handle, Position, type Node as FlowNode, type NodeProps } from '@xyflow/react'
 import {
   ChevronRight,
   EyeOff,
+  Folder,
   Link2,
   Loader2,
   Lock,
@@ -16,7 +17,9 @@ import { matchesQuery } from '../state/model'
 import type { GroupModel } from '../state/model'
 import { useGraphStore } from '../state/store'
 import { useOperationStore } from '../state/operations'
+import { useContextMenuStore } from '../state/context-menu-store'
 import { FileIcon } from './FileIcon'
+import { RenameField } from './RenameField'
 
 export interface BranchNodeData extends Record<string, unknown> {
   group: GroupModel
@@ -95,10 +98,16 @@ function SyntheticRow({ group }: { group: GroupModel }): JSX.Element {
 export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNodeType>): JSX.Element {
   const { group, search, rootId, isRoot } = data
   const select = useGraphStore((state) => state.select)
+  const startRename = useGraphStore((state) => state.startRename)
+  const editingPath = useGraphStore((state) => state.editingPath)
+  const pendingFolder = useGraphStore((state) => state.pendingFolder)
+  const cancelNewFolder = useGraphStore((state) => state.cancelNewFolder)
   const toggleFold = useGraphStore((state) => state.toggleFold)
   const toggleExpandFolder = useGraphStore((state) => state.toggleExpandFolder)
   const expandFolder = useGraphStore((state) => state.expandFolder)
   const expanded = useGraphStore((state) => state.expanded)
+  const rename = useOperationStore((state) => state.rename)
+  const createFolder = useOperationStore((state) => state.createFolder)
 
   const drag = useOperationStore((state) => state.drag)
   const beginDrag = useOperationStore((state) => state.beginDrag)
@@ -138,6 +147,14 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
     return [path]
   }
 
+  const openMenu = (event: MouseEvent<HTMLElement>, path: string, kind: 'row' | 'group'): void => {
+    event.preventDefault()
+    event.stopPropagation()
+    const state = useGraphStore.getState()
+    if (!state.selection.has(path)) state.select(path, 'single')
+    useContextMenuStore.getState().openAt({ path, kind }, event.clientX, event.clientY)
+  }
+
   const startDrag = (event: DragEvent<HTMLElement>, path: string, label: string): void => {
     const sources = dragSourcesFor(path)
     beginDrag(sources)
@@ -156,10 +173,13 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
 
   const groupDropClass =
     drag?.over !== null && drag?.over?.kind === 'group' && drag.over.path === group.path ? ' branch-node--drop-target' : ''
+  const editingInGroup =
+    editingPath === group.path || group.rows.some((row) => row.path === editingPath)
+  const pendingHere = pendingFolder !== null && pendingFolder.parentDir === group.path
 
   return (
     <div
-      className={`branch-node${group.folded ? ' branch-node--folded' : ''}${isRoot ? ' branch-node--root' : ''}${groupDropClass}`}
+      className={`branch-node${group.folded ? ' branch-node--folded' : ''}${isRoot ? ' branch-node--root' : ''}${groupDropClass}${editingInGroup || pendingHere ? ' branch-node--renaming' : ''}`}
       role="group"
       aria-label={`${group.node.name}, ${count} items`}
     >
@@ -181,8 +201,14 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
           event.stopPropagation()
           select(group.path, event.metaKey || event.ctrlKey ? 'toggle' : 'single')
         }}
+        onContextMenu={(event) => openMenu(event, group.path, 'group')}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            event.stopPropagation()
+            startRename(group.path)
+          } else if (event.key === ' ') {
             event.preventDefault()
             select(group.path, 'single')
           }
@@ -210,9 +236,19 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
       >
         <span className="branch-node__title">
           <FileIcon rootId={rootId} node={group.node} size={13} />
-          <span className="branch-node__name" title={group.node.path}>
-            {group.node.name}
-          </span>
+          {editingPath === group.path ? (
+            <RenameField
+              initialName={group.node.name}
+              kind="folder"
+              ariaLabel={`Rename ${group.node.name}`}
+              onCommit={(name) => rename(group.path, name)}
+              onCancel={() => useGraphStore.getState().cancelRename()}
+            />
+          ) : (
+            <span className="branch-node__name" title={group.node.path}>
+              {group.node.name}
+            </span>
+          )}
         </span>
         <span className="branch-node__meta">
           <span className="branch-node__count" title={`${count} items`}>
@@ -280,6 +316,16 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
                     event.metaKey || event.ctrlKey ? 'toggle' : event.shiftKey ? 'range' : 'single'
                   )
                 }}
+                onContextMenu={(event) => openMenu(event, row.path, 'row')}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    if (!isSelected) select(row.path, 'single')
+                    startRename(row.path)
+                  }
+                }}
                 onDoubleClick={(event) => {
                   event.stopPropagation()
                   if (isFolder && row.hasChildren) toggleExpandFolder(row.path)
@@ -318,7 +364,18 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
               >
                 <span className="branch-row__main">
                   <FileIcon rootId={rootId} node={row} size={16} />
-                  <span className="branch-row__name">{row.name}</span>
+                  {editingPath === row.path ? (
+                    <RenameField
+                      initialName={row.name}
+                      kind={row.kind}
+                      selectBaseName
+                      ariaLabel={`Rename ${row.name}`}
+                      onCommit={(name) => rename(row.path, name)}
+                      onCancel={() => useGraphStore.getState().cancelRename()}
+                    />
+                  ) : (
+                    <span className="branch-row__name">{row.name}</span>
+                  )}
                 </span>
                 <span className="branch-row__trailing">
                   {rowBadges(row)}
@@ -350,6 +407,20 @@ export const BranchNode = memo(function BranchNode({ data }: NodeProps<BranchNod
               </div>
             )
           })}
+        {!group.folded && pendingFolder !== null && pendingFolder.parentDir === group.path && (
+          <div className="branch-row branch-row--pending nodrag nopan" role="treeitem" aria-label="New folder name">
+            <span className="branch-row__main">
+              <Folder size={16} aria-hidden="true" />
+              <RenameField
+                initialName={pendingFolder.name}
+                kind="folder"
+                ariaLabel="New folder name"
+                onCommit={(name) => createFolder(group.path, name)}
+                onCancel={cancelNewFolder}
+              />
+            </span>
+          </div>
+        )}
         {!group.folded && group.synthetic !== null && <SyntheticRow group={group} />}
       </div>
     </div>

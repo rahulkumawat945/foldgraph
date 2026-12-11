@@ -79,16 +79,14 @@ export function ConflictSheet(): JSX.Element | null {
     }
   }
 
-  const applyAllFor = (step: PlannedStep): void => {
-    const choice = choices[step.source] ?? 'keep-both'
+  const applyAllChoice = (choice: ConflictChoice): void => {
     const next: Record<string, ConflictChoice> = {}
     for (const other of steps) next[other.source] = choice
     setChoices(next)
     if (choice !== 'replace') setReplaceConfirmed(new Set())
   }
 
-  const allShareChoice = (step: PlannedStep): boolean => {
-    const choice = choices[step.source]
+  const allShareChoice = (choice: ConflictChoice): boolean => {
     return steps.every((other) => choices[other.source] === choice)
   }
 
@@ -208,14 +206,19 @@ export function ConflictSheet(): JSX.Element | null {
                   </label>
                 )}
 
-                <label className="conflict-row__apply-all">
-                  <input
-                    type="checkbox"
-                    checked={allShareChoice(step)}
-                    onChange={() => applyAllFor(step)}
-                  />
-                  Apply {CHOICE_LABEL[choice]} to all conflicts
-                </label>
+                <div className="conflict-row__apply-all" role="group" aria-label="Apply a choice to all conflicts">
+                  <span className="conflict-row__apply-all-label">Apply to all:</span>
+                  {(Object.keys(CHOICE_LABEL) as ConflictChoice[]).map((option) => (
+                    <label key={option} className="conflict-row__apply-option">
+                      <input
+                        type="checkbox"
+                        checked={allShareChoice(option)}
+                        onChange={() => applyAllChoice(option)}
+                      />
+                      {CHOICE_LABEL[option]}
+                    </label>
+                  ))}
+                </div>
               </section>
             )
           })}

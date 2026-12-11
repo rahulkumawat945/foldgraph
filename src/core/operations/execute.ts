@@ -144,6 +144,26 @@ async function removeDestination(context: ExecContext, targetPath: string): Prom
   await withWindowsRetry(context, () => context.fs.rm(targetPath, { recursive: true, force: false }))
 }
 
+/**
+ * Re-check an explicit "Replace" immediately before deleting the destination.
+ * The planner only permits a file or an empty folder, but that folder may have
+ * gained content between plan and apply (another process, plan TTL). Refusing
+ * here keeps the same typed conflict the planner reports instead of silently
+ * deleting a tree.
+ */
+async function assertReplaceable(context: ExecContext, targetPath: string): Promise<void> {
+  const stats = await context.fs.lstat(targetPath)
+  if (!stats.isDirectory() || stats.isSymbolicLink()) return
+  const entries = await context.fs.readdir(targetPath)
+  if (entries.length > 0) {
+    throw new OperationsError(
+      'EEXIST',
+      `"${path.basename(targetPath)}" is a folder that is not empty; only files and empty folders can be replaced.`,
+      targetPath
+    )
+  }
+}
+
 async function crossVolumeMove(context: ExecContext, source: string, destination: string): Promise<void> {
   try {
     await withWindowsRetry(context, () => context.fs.cp(source, destination, COPY_OPTIONS))
@@ -235,6 +255,7 @@ async function executeStep(context: ExecContext, step: PlannedStep): Promise<voi
 
   const overwrite = step.operation.op === 'move' || step.operation.op === 'copy' ? step.operation.overwrite === true : false
   if (overwrite && (await pathExists(context, destination))) {
+    await assertReplaceable(context, destination)
     await removeDestination(context, destination)
   }
 
@@ -356,16 +377,24 @@ export async function applyPlan(input: ApplyPlanInput): Promise<ApplyResult> {
     }
   }
 
-  input.undoStore?.add({
-    token: undoToken,
-    rootId: plan.rootId,
-    rootPath: plan.rootPath,
-    planId: plan.planId,
-    actor: plan.actor,
-    operations: plan.steps.map((step) => step.operation),
-    entries,
-    createdAt: context.now()
-  })
+  // Trash is irreversible, so it is never part of an undo/redo record. A
+  // mixed batch keeps the token for its reversible steps only.
+  const undoOperations = plan.steps
+    .filter((step) => step.operation.op !== 'trash')
+    .map((step) => step.operation)
+
+  if (entries.length > 0) {
+    input.undoStore?.add({
+      token: undoToken,
+      rootId: plan.rootId,
+      rootPath: plan.rootPath,
+      planId: plan.planId,
+      actor: plan.actor,
+      operations: undoOperations,
+      entries,
+      createdAt: context.now()
+    })
+  }
 
   return { planId: plan.planId, completed, failed, skipped, undoToken }
 }

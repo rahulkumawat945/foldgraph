@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type JSX } from 'react'
 import {
   FolderInput,
   FolderOpen,
+  FolderPlus,
   FoldVertical,
   Monitor,
   Moon,
@@ -57,9 +58,12 @@ export function Toolbar(): JSX.Element {
   const animations = useGraphStore((state) => state.animations)
   const setSetting = useGraphStore((state) => state.setSetting)
   const selectionSize = useGraphStore((state) => state.selection.size)
+  const confirmTrash = useGraphStore((state) => state.confirmTrash)
+  const beginNewFolder = useGraphStore((state) => state.beginNewFolder)
 
   const undoStack = useOperationStore((state) => state.undoStack)
   const redoStack = useOperationStore((state) => state.redoStack)
+  const lastBatchTrashOnly = useOperationStore((state) => state.lastBatchTrashOnly)
   const undoLast = useOperationStore((state) => state.undoLast)
   const redoLast = useOperationStore((state) => state.redoLast)
   const moveSelectionTo = useOperationStore((state) => state.moveSelectionTo)
@@ -70,6 +74,14 @@ export function Toolbar(): JSX.Element {
 
   const matches = useMemo(() => findMatches(nodes, search), [nodes, search])
   const matchIndex = matches.findIndex((node) => node.path === primary)
+
+  const isMac = window.branch.platform === 'darwin'
+  const shortcut = (key: string, modifiers: { shift?: boolean; alt?: boolean } = {}): string => {
+    const prefix = isMac ? '⌘' : 'Ctrl+'
+    const shift = modifiers.shift === true ? (isMac ? '⇧' : 'Shift+') : ''
+    const alt = modifiers.alt === true ? (isMac ? '⌥' : 'Alt+') : ''
+    return `${prefix}${shift}${alt}${key}`
+  }
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -87,8 +99,6 @@ export function Toolbar(): JSX.Element {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [requestFit])
-
-  const isMac = window.branch.platform === 'darwin'
 
   return (
     <header className={`toolbar${isMac ? ' toolbar--mac' : ''}`} role="toolbar" aria-label="Main toolbar">
@@ -116,13 +126,13 @@ export function Toolbar(): JSX.Element {
         <div className="toolbar__group" role="group" aria-label="History">
           <IconButton
             icon={Undo2}
-            label="Undo (⌘Z)"
+            label={`Undo (${shortcut('Z')})`}
             onClick={() => void undoLast()}
-            disabled={undoStack.length === 0 || phase !== 'idle'}
+            disabled={(undoStack.length === 0 && !lastBatchTrashOnly) || phase !== 'idle'}
           />
           <IconButton
             icon={Redo2}
-            label="Redo (⇧⌘Z)"
+            label={`Redo (${shortcut('Z', { shift: true })})`}
             onClick={() => void redoLast()}
             disabled={redoStack.length === 0 || phase !== 'idle'}
           />
@@ -141,8 +151,15 @@ export function Toolbar(): JSX.Element {
         )}
 
         <IconButton
+          icon={FolderPlus}
+          label={`New Folder (${shortcut('N', { shift: true })})`}
+          onClick={() => beginNewFolder()}
+          disabled={root === null || phase !== 'idle'}
+        />
+
+        <IconButton
           icon={FolderInput}
-          label="Move selection to… (⌘⇧M)"
+          label={`Move selection to… (${shortcut('M', { shift: true })})`}
           onClick={() => void moveSelectionTo()}
           disabled={selectionSize === 0 || root === null || phase !== 'idle'}
         />
@@ -252,6 +269,14 @@ export function Toolbar(): JSX.Element {
                     onChange={(event) => setSetting({ animations: event.target.checked })}
                   />
                   Animate layout changes
+                </label>
+                <label className="popover__check">
+                  <input
+                    type="checkbox"
+                    checked={confirmTrash}
+                    onChange={(event) => setSetting({ confirmTrash: event.target.checked })}
+                  />
+                  Confirm before moving to Trash
                 </label>
               </div>
             )}

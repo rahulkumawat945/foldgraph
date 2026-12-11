@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell, type OpenDialogOptions } from 'electron'
 import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import { IPC } from '@shared/ipc-contract'
 import type {
   ApplyResult,
@@ -15,6 +16,7 @@ import type {
   StartupSettings,
   StartupState,
   ThemeMode,
+  TrashInfo,
   UndoResult
 } from '@shared/types'
 import { createInvokeHandler } from './ipc-handler'
@@ -67,12 +69,38 @@ function startupSettings(settings: SettingsStore): StartupSettings {
     scanDepth: current.scanDepth,
     showFiles: current.showFiles,
     showHidden: current.showHidden,
+    confirmTrash: current.confirmTrash,
     animations: current.animations
   }
 }
 
 function validTheme(value: unknown): ThemeMode | undefined {
   return value === 'light' || value === 'dark' || value === 'system' ? value : undefined
+}
+
+/**
+ * The item-trash directory for the current platform. Windows has no stable
+ * path to the Recycle Bin, so Open Trash/Reveal are hidden there.
+ */
+async function trashLocation(): Promise<TrashInfo> {
+  let candidate: string | null = null
+  let label = 'Trash'
+  if (process.platform === 'darwin') {
+    candidate = path.join(app.getPath('home'), '.Trash')
+  } else if (process.platform === 'linux') {
+    const dataHome = process.env['XDG_DATA_HOME'] ?? path.join(app.getPath('home'), '.local', 'share')
+    candidate = path.join(dataHome, 'Trash', 'files')
+  } else {
+    label = 'Recycle Bin'
+  }
+
+  if (candidate === null) return { path: null, label }
+  try {
+    const stats = await fs.stat(candidate)
+    return stats.isDirectory() ? { path: candidate, label } : { path: null, label }
+  } catch {
+    return { path: null, label }
+  }
 }
 
 async function favoriteLocations(): Promise<FavoriteLocation[]> {
@@ -198,6 +226,41 @@ export function registerIpcHandlers({ settings, roots, operations, allowed }: Ip
     return null
   })
 
+  invoke<null>(IPC.openItem, async (request) => {
+    const record = requestRecord(request)
+    const rootId = readString(record, 'rootId')
+    const targetPath = readString(record, 'path')
+    const resolved = await roots.resolveItem(rootId, targetPath, false)
+    const failure = await shell.openPath(resolved)
+    if (failure.length > 0) {
+      throw new IpcFailure('INTERNAL_ERROR', 'The item could not be opened.', resolved)
+    }
+    return null
+  })
+
+  invoke<TrashInfo>(IPC.trashInfo, () => trashLocation())
+
+  invoke<null>(IPC.openTrash, async () => {
+    const info = await trashLocation()
+    if (info.path === null) {
+      throw new IpcFailure('TRASH_UNAVAILABLE', `${info.label} is not available on this system.`)
+    }
+    const failure = await shell.openPath(info.path)
+    if (failure.length > 0) {
+      throw new IpcFailure('TRASH_UNAVAILABLE', `${info.label} could not be opened.`, info.path)
+    }
+    return null
+  })
+
+  invoke<null>(IPC.revealTrash, async () => {
+    const info = await trashLocation()
+    if (info.path === null) {
+      throw new IpcFailure('TRASH_UNAVAILABLE', `${info.label} is not available on this system.`)
+    }
+    shell.showItemInFolder(info.path)
+    return null
+  })
+
   invoke<null>(IPC.copyPath, async (request) => {
     const record = requestRecord(request)
     const rootId = readString(record, 'rootId')
@@ -214,6 +277,7 @@ export function registerIpcHandlers({ settings, roots, operations, allowed }: Ip
     if (theme !== undefined) patch.theme = theme
     if (typeof record.showFiles === 'boolean') patch.showFiles = record.showFiles
     if (typeof record.showHidden === 'boolean') patch.showHidden = record.showHidden
+    if (typeof record.confirmTrash === 'boolean') patch.confirmTrash = record.confirmTrash
     if (typeof record.animations === 'boolean') patch.animations = record.animations
     if (typeof record.scanDepth === 'number' && Number.isInteger(record.scanDepth)) {
       patch.scanDepth = record.scanDepth
@@ -268,14 +332,15 @@ export function registerIpcHandlers({ settings, roots, operations, allowed }: Ip
     return null
   })
 
-  invoke<string | null>(IPC.pickMoveDestination, async (request) => {
+  invoke<string | null>(IPC.pickDestination, async (request) => {
     const record = requestRecord(request)
     const rootId = readString(record, 'rootId')
+    const mode = record['mode'] === 'copy' ? 'copy' : 'move'
     const rootPath = roots.getRootPath(rootId)
     const options: OpenDialogOptions = {
       properties: ['openDirectory'],
       defaultPath: rootPath,
-      title: 'Move to folder'
+      title: mode === 'copy' ? 'Copy to folder' : 'Move to folder'
     }
     const focusedWindow = BrowserWindow.getFocusedWindow()
     const result =

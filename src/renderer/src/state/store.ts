@@ -11,15 +11,16 @@ import type {
   ThemeMode
 } from '@shared/types'
 import { applyTheme, persistTheme, storedTheme, systemPrefersDark } from '../lib/theme'
-import { remapPath, remapPaths } from '../lib/paths'
+import { nextAvailableName, remapPath, remapPaths } from '../lib/paths'
 import { findMatches, rangeWithinSiblings, type DirectoryTotals } from './model'
 import { isUnderAny, mutationPaths, type MutationDirection } from './mutations'
+import { remapRenameState } from './rename'
 import type { SettingsPatch } from '@shared/types'
 
 export type AppStatus = 'welcome' | 'loading' | 'ready' | 'error'
 export type SelectionMode = 'single' | 'toggle' | 'range'
 
-export type ToastActionKind = 'undo' | 'review'
+export type ToastActionKind = 'undo' | 'review' | 'open-trash' | 'reveal-trash'
 
 export interface ToastAction {
   kind: ToastActionKind
@@ -29,7 +30,12 @@ export interface ToastAction {
 export interface ToastState {
   message: string
   token: number
-  action?: ToastAction
+  actions?: ToastAction[]
+}
+
+export interface PendingFolderState {
+  parentDir: string
+  name: string
 }
 
 interface GraphState {
@@ -62,6 +68,7 @@ interface GraphState {
   scanDepth: number
   showFiles: boolean
   showHidden: boolean
+  confirmTrash: boolean
   animations: boolean
 
   recents: RecentRoot[]
@@ -70,6 +77,10 @@ interface GraphState {
 
   sidebarOpen: boolean
   inspectorOpen: boolean
+  /** Path whose name is being edited inline (row or group header). */
+  editingPath: string | null
+  /** A pending new-folder row; no directory exists until it is confirmed. */
+  pendingFolder: PendingFolderState | null
   toast: ToastState | null
   fitNonce: number
 
@@ -99,7 +110,13 @@ interface GraphState {
   toggleInspector(): void
   requestFit(): void
   clearFocusPath(): void
-  showToast(message: string, action?: ToastState['action']): void
+  startRename(path: string): void
+  cancelRename(): void
+  /** Apply a successful engine rename to the graph without a rescan. */
+  applyRenameRemap(source: string, destination: string): void
+  beginNewFolder(): Promise<void>
+  cancelNewFolder(): void
+  showToast(message: string, actions?: ToastState['actions']): void
   dismissToast(token: number): void
   setError(message: string | null): void
   /** Re-scan after a mutation and remap expansion, fold and selection. */
@@ -174,6 +191,8 @@ function emptyGraph(): Pick<
   | 'search'
   | 'preSearchExpanded'
   | 'focusPath'
+  | 'editingPath'
+  | 'pendingFolder'
 > {
   return {
     nodes: {},
@@ -189,7 +208,9 @@ function emptyGraph(): Pick<
     anchor: null,
     search: '',
     preSearchExpanded: null,
-    focusPath: null
+    focusPath: null,
+    editingPath: null,
+    pendingFolder: null
   }
 }
 
@@ -215,6 +236,7 @@ export const useGraphStore = create<GraphState>()((set, get) => {
     scanDepth: 2,
     showFiles: false,
     showHidden: false,
+    confirmTrash: true,
     animations: true,
 
     recents: [],
@@ -223,6 +245,8 @@ export const useGraphStore = create<GraphState>()((set, get) => {
 
     sidebarOpen: true,
     inspectorOpen: false,
+    editingPath: null,
+    pendingFolder: null,
     toast: null,
     fitNonce: 0,
 
@@ -253,6 +277,7 @@ export const useGraphStore = create<GraphState>()((set, get) => {
             scanDepth: startup.settings.scanDepth,
             showFiles: startup.settings.showFiles,
             showHidden: startup.settings.showHidden,
+            confirmTrash: startup.settings.confirmTrash,
             animations: startup.settings.animations,
             unavailablePath: startup.lastRootUnavailablePath
           })
@@ -694,9 +719,96 @@ export const useGraphStore = create<GraphState>()((set, get) => {
       set({ focusPath: null })
     },
 
-    showToast(message, action): void {
+    startRename(path): void {
+      const state = get()
+      const root = state.root
+      const node = state.nodes[path]
+      if (root === null || node === undefined) return
+      if (node.path === root.path) {
+        state.showToast("The root folder can't be renamed.")
+        return
+      }
+      set({ editingPath: path, pendingFolder: null })
+    },
+
+    cancelRename(): void {
+      if (get().editingPath !== null) set({ editingPath: null })
+    },
+
+    applyRenameRemap(source, destination): void {
+      const state = get()
+      if (state.nodes[source] === undefined) return
+      const next = remapRenameState(
+        {
+          nodes: state.nodes,
+          childrenByDir: state.childrenByDir,
+          totals: state.totals,
+          expanded: state.expanded,
+          loaded: state.loaded,
+          folded: state.folded,
+          selection: state.selection,
+          errors: state.errors,
+          primary: state.primary,
+          anchor: state.anchor,
+          focusPath: state.focusPath,
+          preSearchExpanded: state.preSearchExpanded
+        },
+        source,
+        destination,
+        window.branch.platform
+      )
+      set({ ...next, editingPath: null })
+    },
+
+    async beginNewFolder(): Promise<void> {
+      const state = get()
+      const root = state.root
+      if (root === null || state.busy) return
+
+      const primaryNode = state.primary === null ? undefined : state.nodes[state.primary]
+      let targetDir = root.path
+      if (primaryNode !== undefined) {
+        targetDir =
+          primaryNode.kind === 'folder' ? primaryNode.path : (primaryNode.parentId ?? root.path)
+      }
+
+      if (!state.expanded.has(targetDir) && targetDir !== root.path) {
+        await get().expandFolder(targetDir)
+      }
+      if (get().root?.id !== root.id) return
+
+      const current = get()
+      const taken = (current.childrenByDir[targetDir] ?? [])
+        .map((id) => current.nodes[id]?.name)
+        .filter((name): name is string => name !== undefined)
+      const picked = nextAvailableName('untitled folder', true, taken, window.branch.platform)
+
+      const folded = new Set(current.folded)
+      folded.delete(targetDir)
+      const expanded = new Set(current.expanded)
+      expanded.add(targetDir)
+
+      set({
+        folded,
+        expanded,
+        pendingFolder: { parentDir: targetDir, name: picked.name },
+        editingPath: null
+      })
+    },
+
+    cancelNewFolder(): void {
+      if (get().pendingFolder !== null) set({ pendingFolder: null })
+    },
+
+    showToast(message, actions): void {
       toastToken += 1
-      set({ toast: { message, token: toastToken, ...(action !== undefined ? { action } : {}) } })
+      set({
+        toast: {
+          message,
+          token: toastToken,
+          ...(actions !== undefined && actions.length > 0 ? { actions } : {})
+        }
+      })
     },
 
     dismissToast(token): void {

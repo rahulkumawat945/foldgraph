@@ -365,12 +365,53 @@ describe('operation engine', () => {
     expect(result.completed).toHaveLength(1)
     expect(trashed).toHaveLength(1)
     expect(await exists(tree.visibleFile)).toBe(false)
-    expect(runner.undoes.get(result.undoToken)?.entries).toHaveLength(0)
-
-    const undo = await runner.undo(result.undoToken)
-    expect(undo.completed).toHaveLength(0)
-    expect(undo.failed).toHaveLength(0)
+    expect(runner.undoes.get(result.undoToken)).toBeUndefined()
+    await expect(runner.undo(result.undoToken)).rejects.toMatchObject({ code: 'PLAN_NOT_FOUND' })
     expect(await exists(tree.visibleFile)).toBe(false)
+  })
+
+  it('filters trash out of a mixed batch redo so items are not trashed twice', async () => {
+    const runner = engine()
+    const plan = await runner.plan([
+      { op: 'move', source: tree.visibleFile, destinationDir: tree.alpha },
+      { op: 'trash', path: tree.hiddenFile }
+    ])
+    const applied = await runner.apply(plan.planId)
+    expect(trashed).toHaveLength(1)
+
+    await runner.undo(applied.undoToken)
+    expect(await exists(tree.visibleFile)).toBe(true)
+
+    const redone = await runner.redo(applied.undoToken)
+    expect(redone.failed).toHaveLength(0)
+    expect(trashed).toHaveLength(1)
+    expect(await exists(path.join(tree.alpha, 'visible.txt'))).toBe(true)
+  })
+
+  it('refuses an overwrite when the destination gains content between plan and apply', async () => {
+    const target = path.join(tree.root, 'raced')
+    await mkdir(target)
+    const runner = engine()
+    const plan = await runner.plan([
+      {
+        op: 'move',
+        source: tree.spaces,
+        destinationDir: tree.root,
+        destinationName: 'raced',
+        overwrite: true
+      }
+    ])
+    expect(plan.steps[0].conflict).toBeNull()
+
+    // Another process adds a file after the plan; the apply must not delete it.
+    await writeFile(path.join(target, 'late.txt'), 'late', 'utf8')
+
+    const applied = await runner.apply(plan.planId)
+    expect(applied.failed).toHaveLength(1)
+    expect(applied.failed[0].error?.code).toBe('EEXIST')
+    expect(applied.failed[0].error?.message).toMatch(/not empty/i)
+    expect(await exists(path.join(target, 'late.txt'))).toBe(true)
+    expect(await exists(tree.spaces)).toBe(true)
   })
 
   it('redoes an undone batch and refuses when the destination changed', async () => {

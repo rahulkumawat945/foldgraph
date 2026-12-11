@@ -1,12 +1,15 @@
 import { useEffect, type JSX } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import { ConflictSheet } from './components/ConflictSheet'
+import { ContextMenu } from './components/ContextMenu'
 import { GraphCanvas } from './components/GraphCanvas'
 import { Inspector } from './components/Inspector'
 import { ProgressSheet } from './components/ProgressSheet'
 import { Sidebar } from './components/Sidebar'
 import { Toast } from './components/Toast'
 import { Toolbar } from './components/Toolbar'
+import { TrashConfirm } from './components/TrashConfirm'
+import { useKeyboardMap } from './hooks/useKeyboardMap'
 import { useGraphStore } from './state/store'
 import { useOperationStore } from './state/operations'
 
@@ -14,7 +17,6 @@ export default function App(): JSX.Element {
   const bootstrap = useGraphStore((state) => state.bootstrap)
   const chooseFolder = useGraphStore((state) => state.chooseFolder)
   const setSystemDark = useGraphStore((state) => state.setSystemDark)
-  const clearSelection = useGraphStore((state) => state.clearSelection)
   const requestFit = useGraphStore((state) => state.requestFit)
   const sidebarOpen = useGraphStore((state) => state.sidebarOpen)
   const inspectorOpen = useGraphStore((state) => state.inspectorOpen)
@@ -22,9 +24,8 @@ export default function App(): JSX.Element {
   const status = useGraphStore((state) => state.status)
   const error = useGraphStore((state) => state.error)
   const setError = useGraphStore((state) => state.setError)
-  const undoLast = useOperationStore((state) => state.undoLast)
-  const redoLast = useOperationStore((state) => state.redoLast)
-  const moveSelectionTo = useOperationStore((state) => state.moveSelectionTo)
+
+  useKeyboardMap()
 
   useEffect(() => {
     void bootstrap()
@@ -62,42 +63,6 @@ export default function App(): JSX.Element {
     []
   )
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent): void => {
-      const target = event.target
-      const typing =
-        target instanceof HTMLElement &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-
-      const operations = useOperationStore.getState()
-      const sheetOpen = operations.conflict !== null
-      const modifier = event.metaKey || event.ctrlKey
-      if (modifier && !typing && !sheetOpen) {
-        if (event.key.toLowerCase() === 'z') {
-          event.preventDefault()
-          if (event.shiftKey) void redoLast()
-          else void undoLast()
-          return
-        }
-        if (event.key.toLowerCase() === 'y') {
-          event.preventDefault()
-          void redoLast()
-          return
-        }
-        if (event.shiftKey && event.key.toLowerCase() === 'm') {
-          event.preventDefault()
-          void moveSelectionTo()
-          return
-        }
-      }
-
-      if (event.key !== 'Escape' || typing) return
-      clearSelection()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [clearSelection, undoLast, redoLast, moveSelectionTo])
-
   return (
     <div className="app">
       <Toolbar />
@@ -118,7 +83,9 @@ export default function App(): JSX.Element {
       )}
 
       <Toast />
+      <ContextMenu />
       <ConflictSheet />
+      <TrashConfirm />
       <ProgressSheet />
     </div>
   )

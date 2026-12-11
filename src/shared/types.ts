@@ -125,7 +125,18 @@ export interface StartupSettings {
   scanDepth: number
   showFiles: boolean
   showHidden: boolean
+  confirmTrash: boolean
   animations: boolean
+}
+
+/**
+ * Where the platform keeps trashed items. `path` is null when FoldGraph cannot
+ * name a Trash location (Windows, or a Linux home without an XDG trash dir);
+ * the toast then hides its Open Trash/Reveal actions.
+ */
+export interface TrashInfo {
+  path: string | null
+  label: string
 }
 
 export interface FavoriteLocation {
@@ -155,6 +166,7 @@ export interface SettingsPatch {
   scanDepth?: number
   showFiles?: boolean
   showHidden?: boolean
+  confirmTrash?: boolean
   animations?: boolean
 }
 
