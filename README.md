@@ -15,52 +15,89 @@ Renaming is a copy change plus packaging identifiers, not an architecture change
 
 ## Status
 
-M1 is complete: open a folder, see the foldable directory graph with real icons, fold groups,
-lazy-expand folders, search, inspect, and switch light/dark. M2.1/M2.2 are merged: the operations
-engine, internal drag move/copy, multi-select, conflict sheet, progress, and undo/redo. M2.3
-(rename, new folder, Trash, context menu) is in progress.
+T1 scaffold. The Electron implementation has been removed from the working tree and replaced by
+a Tauri 2 shell: a Rust binary (`src-tauri/`) that opens one window with a static welcome page
+(`src/`). The window shows the product title, empty-state copy, and an inert Open Folder control.
 
-The design mocks in `docs/design/` were revised on December 12 (macOS system palette, pill
-controls, floating sidebar). That visual refresh is queued as M2.5; the current build still uses
-the previous look.
+Folder picking, scanning, the directory graph, and all file operations are still ahead (M1–M4 in
+the brief). The renderer has no filesystem access; the only command wired today is `app_info`.
+
+## Stack
+
+- **Tauri 2** desktop shell; the Rust backend owns every OS and filesystem operation.
+- **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm, no
+  bundler, no TypeScript, no React/Vue/Svelte.
+- Rust crates (closed list for the scaffold): `tauri` 2, `serde`, `serde_json`; `tauri-build` as
+  the build dependency.
+- `src-tauri/src/core` stays free of `tauri` imports so scanning, planning, and the future agent
+  adapter remain testable and portable.
+- `capabilities/default.json` grants only `core:default`; there is no `fs`, `shell`, or `http`
+  plugin and no remote content.
 
 ## Run locally
 
-Requires Node 20.19+ (Node 22 LTS recommended).
+Prerequisites: a Rust toolchain and the Tauri CLI 2 (`cargo tauri --version`). There is no Node
+install step.
 
 ```bash
-npm install
-npm run dev        # Electron window with hot reload
-npm run typecheck
-npm run test
-npm run lint
-npm run build      # production bundle in out/
-npm start          # run the production build from out/
+cargo tauri dev      # compile the Rust app and open the FoldGraph window
+cargo tauri build    # produce a release bundle for the current platform
 ```
 
-File operations in the app are real. Use a scratch folder when trying drag, copy, or undo.
-Stopping `npm run dev` with Ctrl+C closes the app.
+The first `cargo tauri dev` compiles the Tauri dependency tree and can take several minutes.
+Stopping it with Ctrl+C closes the app.
 
-This repository is initialized so the delivery pipeline has a local git target while the remote
-repository is being prepared. When the remote is available it should be added as the project
-resource and this history pushed unchanged.
+## Verify
+
+Run from `src-tauri/` (the Cargo project root):
+
+```bash
+cd src-tauri
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo test
+```
+
+## Layout
+
+```
+src/                      static renderer, served as-is by Tauri
+  index.html              shell markup
+  style.css               design tokens, layout, welcome state
+  app.js                  boot, store subscription, Tauri invoke wiring
+  store.js                state object, mutators, subscriptions
+  graph.js                graph viewport (layout lands with M1)
+  ui.js                   welcome view and status bar rendering
+  format.js               bytes, dates, middle-truncation helpers
+src-tauri/
+  Cargo.toml              Rust dependencies (closed list)
+  build.rs                tauri-build
+  tauri.conf.json         product name, identifier, window, CSP
+  capabilities/           least-privilege window capability
+  icons/                  generated app icons
+  src/
+    main.rs               builder, managed state, command registration
+    state.rs              app state (root registry lands with M1)
+    commands.rs           the Tauri command surface
+    core/mod.rs           pure Rust core, no tauri imports
+docs/                     product brief, decision records, design mocks
+```
+
+## Security baseline
+
+- `tauri.conf.json` CSP: `default-src 'self'; img-src 'self' data:; style-src 'self'
+  'unsafe-inline'; script-src 'self'`. No `unsafe-eval`, no remote content.
+- `capabilities/default.json` grants only `core:default` to the main window.
+- The renderer calls named Tauri commands (`window.__TAURI__.core.invoke`); it never receives a
+  path or filesystem API.
+- Icons and all future file I/O are Rust-side only.
 
 ## Source material
 
 - `docs/design/PROMPT.md` — product brief, milestones, data contracts, security rules.
 - `docs/design/nodefinder-light.html` — interactive light-mode design.
 - `docs/design/nodefinder-dark.html` — the same design in dark mode.
+- `docs/decisions/0001-product-shape-and-design.md` — how the v2 mocks reconcile with the brief.
+- `docs/decisions/0002-tauri-rewrite.md` — why the app moved to Tauri 2 + Rust.
 
-## Planned stack
-
-Electron + TypeScript, electron-vite, React, `@xyflow/react`, `d3-hierarchy`, `chokidar`, `zustand`,
-plain CSS with custom properties, `lucide-react`, `electron-builder`, Vitest.
-
-The hard rule: `src/core` is pure Node/TypeScript with no Electron imports, so graph scanning,
-layout, and operation planning stay testable and portable.
-
-## Documentation map
-
-- `docs/decisions/0001-product-shape-and-design.md` — how the design mock reconciles with the brief,
-  including foldable directory groups, sizing, typography, and theme decisions.
-- Milestone tickets live in the FoldGraph project in Multica.
+Milestone tickets live in the FoldGraph project in Multica.

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Default capability for the FoldGraph main window: core APIs only.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

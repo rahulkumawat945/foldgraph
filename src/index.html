@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>FoldGraph</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Overlay title bar: dragging is deferred until the window permission
+           for start_dragging is scoped; this scaffold grants only core:default. -->
+      <header class="titlebar">
+        <div class="titlebar__brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">FoldGraph</span>
+        </div>
+        <span class="titlebar__tag">Scaffold</span>
+        <div class="titlebar__spacer"></div>
+      </header>
+
+      <main class="workspace" id="workspace"></main>
+
+      <footer class="statusbar">
+        <span class="statusbar__item" id="status-message">Starting…</span>
+        <span class="statusbar__spacer"></span>
+        <span class="statusbar__item statusbar__item--mono" id="status-version"></span>
+        <span class="statusbar__item" id="status-platform"></span>
+      </footer>
+    </div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
