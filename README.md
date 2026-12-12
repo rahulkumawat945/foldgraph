@@ -58,6 +58,28 @@ branch-group graph:
 - DOM context menu (right-click / Shift+F10): Open, Reveal, Rename, New Folder, Copy, Move To…,
   Move to Trash, Copy Path, Get Info.
 
+**M3 agent seam — delivered (T7).** The commands, approval model, Plan Sheet, Journal, and adapter
+documentation:
+
+- `snapshot` is depth-capped at 4, skips symlinks, caps at 5,000 nodes, and returns stable JSON.
+- `plan_ops`/`plan_import` → `apply_plan` → `undo` is the only mutation path. `apply_plan` takes
+  `approval: "user" | "automation"`; automation is refused unless the user enabled it for that
+  root. The opt-in persists in `app_data_dir/settings.json`, keyed by canonical root path, and
+  defaults to off (a missing or corrupt file is off).
+- Planned steps carry `sourceBytes` so the Plan Sheet and an adapter can show bytes involved
+  without a second read.
+- The Plan Sheet reviews every step as a source → destination row with operation, bytes, conflict
+  badge, and warning. It opens whenever a plan has a conflict or warning (including warning-only
+  duplicate drops); clean drags keep the direct-apply path. Exists rows choose Keep Both /
+  Replace / Skip with Apply to all; Reject applies nothing; Approve re-plans with the decisions and
+  then calls `apply_plan`, so validation, TTL, and fingerprints stay authoritative. Hovering or
+  focusing a row rings the source and destination nodes in the graph.
+- The toolbar Journal pill opens a read-only sheet of recent entries: timestamp, actor, operation,
+  source → destination, result/error, plan id, and undo token. Refresh and Close only.
+- `docs/agent-adapter.md` documents the exact command signatures, JSON shapes, approval semantics,
+  plan lifecycle, and security boundary for a future local process or MCP host. No server is
+  implemented; there is no HTTP listener or network surface.
+
 Everything reads and mutates through the Tauri commands listed below. The renderer has no
 filesystem API.
 
@@ -66,8 +88,8 @@ filesystem API.
 - **Tauri 2** desktop shell; the Rust backend owns every OS and filesystem operation.
 - **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm,
   bundler, TypeScript, or React/Vue/Svelte.
-- Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, and `opener`
-  (validated paths only). `tauri-build` is the build dependency.
+- Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, `opener`
+  (validated paths only), `uuid`, `chrono`, and `trash`. `tauri-build` is the build dependency.
 - `src-tauri/src/core` stays free of `tauri` imports so scanning and the future agent adapter
   remain testable and portable.
 - `capabilities/default.json` grants only `core:default`; there is no `fs`, `shell`, or `http`
@@ -126,13 +148,21 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `undo(rootId, token)` *(async)* | Reverse a completed batch, newest first |
 | `stop_plan(planId)` | Ask a running apply to stop after the current item |
 | `reveal_trash()` *(async)* | Reveal the platform Trash folder for the toast |
-| `journal_tail(limit)` | Newest-first JSONL journal entries |
+| `journal_tail(limit)` | Newest-first JSONL journal entries, capped at 500 |
+| `root_settings(rootId)` | Automation opt-in for one root |
+| `set_root_automation(rootId, enabled)` | Persist a root's automation opt-in (`settings.json`) |
 
 `plan_ops`/`plan_import` accept only paths (or recorded drop indices) inside the open root and
-store the normalized plan in Rust. `apply_plan` revalidates every step, the affected directory
-fingerprints, and the plan's five-minute expiry before the first mutation; a stale plan is
-rejected and the caller must re-plan. Cross-volume moves copy, verify, then trash the source.
-Trash steps are never undoable; destructive Replace sends the old item to Trash first.
+store the normalized plan in Rust. Each `PlannedStep` carries `conflict`, `warning`, and
+`sourceBytes` (regular-file size, `null` for folders/links/`mkdir`). `apply_plan` takes
+`approval: "user" | "automation"`; automation is refused unless `set_root_automation` persisted the
+root's canonical path, which defaults to off and survives restarts. `apply_plan` revalidates every
+step, the affected directory fingerprints, and the plan's five-minute expiry before the first
+mutation; a stale plan is rejected and the caller must re-plan. Cross-volume moves copy, verify,
+then trash the source. Trash steps are never undoable; destructive Replace sends the old item to
+Trash first. The Plan Sheet is the UI review surface and the only place `approval: "user"` comes
+from; it re-plans decisions and never bypasses validation. `docs/agent-adapter.md` is the adapter
+contract and includes the JSON examples.
 
 Path rules: `resolve_leaf` canonicalizes the parent, keeps the last component un-followed, and
 proves containment for inspector/reveal. `open_path` uses `resolve_existing`, which follows links
@@ -181,7 +211,8 @@ src-tauri/
       undo.rs             reverse completed steps newest-first
       names.rs            platform name validation and case-only rename support
       journal.rs          JSONL append + rotation
-docs/                     product brief, decision records, design mocks
+      settings.rs         persisted per-root automation opt-in, canonical-path keyed
+docs/                     product brief, decision records, design mocks, adapter guide
 ```
 
 ## Manual QA (macOS)
@@ -228,11 +259,37 @@ case-only rename target, and a file outside the root for the Finder drop.
     must land under the pointer on a Retina display (DPR 2), and Option must be read while Finder
     still owns the keyboard.
 
+### M3 agent seam QA
+
+Create a fixture with `report.txt` and `dest/report.txt` (an existing destination), plus a clean
+folder for a no-conflict move.
+
+1. Drag `report.txt` onto `dest`: the Plan Sheet opens with one source → destination row, the
+   `Move` operation, “1 KB involved” (or the real size), an “Already exists” badge, and Keep Both
+   selected. Approve is enabled.
+2. Hover the row: the source row and destination node ring in the graph; leave the row and the
+   rings clear. Reject: nothing moves, both files remain.
+3. Repeat and choose Replace: the second destructive confirmation appears first; cancel it and
+   nothing changes. Approve Keep Both: `report 2.txt` is created, `report.txt` is gone, and the
+   original `dest/report.txt` is untouched.
+4. Move a clean file with no conflict: no Plan Sheet opens (the M2 direct-apply path).
+5. Drop two different files with the same basename from Finder: the Plan Sheet opens with the
+   duplicate-drop warning and one row; Approve applies the surviving step.
+6. Open Journal from the toolbar: recent rows show timestamp, actor, operation, source →
+   destination, plan id, result, and undo token. Refresh re-reads; there are no edit controls.
+7. Undo from the toolbar restores the last approved batch; the journal stays append-only.
+8. Automation default: from a test/dev console (or an integration test) call
+   `set_root_automation(rootId, false)` and an `apply_plan(..., "automation")` is refused with
+   “automation is not enabled for this root”. Enable it, apply, restart, and confirm
+   `root_settings` still reports it enabled; disable and confirm it stays off.
+9. `grep -R "TcpListener\|HttpServer\|axum\|warp" src-tauri/src src` returns nothing; the command
+   surface in `docs/agent-adapter.md` matches `commands.rs`.
+
 ### Renderer acceptance harness (dev only)
 
-The M2 renderer flows can be replayed in Chromium without a build. The script serves the real
-`src/` modules and stubs the Tauri command bus with plan/apply/undo semantics; Playwright is the
-only peer dependency and is not installed by this repository:
+The M2/M3 renderer flows can be replayed in Chromium without a build. The script serves the real
+`src/` modules and stubs the Tauri command bus with plan/apply/undo/journal semantics; Playwright
+is the only peer dependency and is not installed by this repository:
 
 ```bash
 PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
@@ -240,9 +297,9 @@ PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-accepta
 
 It runs every check at `deviceScaleFactor` 1 and 2. The DPR-2 pass is the regression guard for the
 Finder drop coordinates: external payloads are CSS pixels, so a renderer that divided by
-`devicePixelRatio` would miss the target. It also feeds the native `copy` flag, checks the
-no-sheet warning toast, the five-item one-plan/one-undo path, the descendant rejection, and the
-Keep Both default.
+`devicePixelRatio` would miss the target. It also feeds the native `copy` flag, exercises the Plan
+Sheet (row content, hover highlight, Reject, Approve Keep Both) and warning-only duplicate drops,
+checks the read-only Journal, the five-item one-plan/one-undo path, and the descendant rejection.
 
 ## Security baseline
 
@@ -260,5 +317,6 @@ Keep Both default.
 - `docs/design/PROMPT.md` — product brief, milestones, data contracts, security rules.
 - `docs/design/nodefinder-light.html` — interactive light-mode design.
 - `docs/design/nodefinder-dark.html` — the same design in dark mode.
+- `docs/agent-adapter.md` — the M3 command bus, JSON shapes, approval model, and security boundary.
 - `docs/decisions/0001-product-shape-and-design.md` — how the v2 mocks reconcile with the brief.
 - `docs/decisions/0002-tauri-rewrite.md` — why the app moved to Tauri 2 + Rust.
