@@ -646,7 +646,8 @@ async function refreshDirectory(dir, { force = true } = {}) {
   const pending = listingInflight.get(dir);
   if (pending) {
     if (force) listingDirty.add(dir);
-    return pending;
+    const outcome = await pending;
+    return Boolean(outcome?.changed || !outcome?.ok);
   }
 
   const task = loadListing(dir, {
