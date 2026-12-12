@@ -143,6 +143,8 @@ function installStub({ fixture, ROOT }) {
   const drops = new Map();
   const undos = new Map();
   const dirs = JSON.parse(JSON.stringify(fixture));
+  const journalEntries = [];
+  const automationRoots = new Set();
   let planSequence = 0;
   let undoSequence = 0;
 
@@ -199,6 +201,14 @@ function installStub({ fixture, ROOT }) {
     );
   }
 
+  /** Bytes a step reports; folders and links report none. */
+  function sizeAt(target) {
+    if (!target) return null;
+    const entry = findNode(target) ?? (dirs[target] ? null : nodeAt(target));
+    if (!entry) return null;
+    return entry.kind === "file" ? entry.size ?? 0 : null;
+  }
+
   function planStep(operation) {
     const step = {
       operation,
@@ -206,10 +216,12 @@ function installStub({ fixture, ROOT }) {
       destination: "",
       conflict: null,
       warning: null,
+      sourceBytes: null,
       externalSource: false,
     };
     if (operation.kind === "trash") {
       step.source = operation.path;
+      step.sourceBytes = sizeAt(operation.path);
       return step;
     }
     if (operation.kind === "mkdir") {
@@ -220,12 +232,14 @@ function installStub({ fixture, ROOT }) {
     if (operation.kind === "rename") {
       step.source = operation.path;
       step.destination = join(parentOf(operation.path), operation.newName);
+      step.sourceBytes = sizeAt(operation.path);
       if (exists(step.destination) && step.destination !== operation.path) {
         step.conflict = "exists";
       }
       return step;
     }
     step.source = operation.source;
+    step.sourceBytes = sizeAt(operation.source);
     step.destination = join(
       operation.destinationDir,
       operation.destinationName || baseName(operation.source),
@@ -285,6 +299,7 @@ function installStub({ fixture, ROOT }) {
         destination,
         conflict: exists(destination) ? "exists" : null,
         warning: null,
+        sourceBytes: sizeAt(source),
         externalSource: true,
         externalIndex: item.index,
       });
@@ -369,10 +384,12 @@ function installStub({ fixture, ROOT }) {
     calls.applies.push({ planId, rootId });
     let completed = 0;
     const errors = [];
+    const outcomes = [];
     plan.steps.forEach((step, index) => {
       try {
         applyStep(step);
         completed += 1;
+        outcomes.push({ index, status: "completed", error: null });
         window.__emit("op-progress", {
           planId,
           index,
@@ -387,15 +404,32 @@ function installStub({ fixture, ROOT }) {
           destination: step.destination,
           error: String(error),
         });
+        outcomes.push({ index, status: "failed", error: String(error) });
       }
     });
     undoSequence += 1;
     const token = `undo-${undoSequence}`;
     if (completed > 0) undos.set(token, plan);
+    const undoToken = completed > 0 ? token : null;
+    for (const outcome of outcomes) {
+      const step = plan.steps[outcome.index];
+      journalEntries.push({
+        timestamp: new Date().toISOString(),
+        actor: "user",
+        planId,
+        step: outcome.index,
+        operation: step.operation.kind,
+        source: step.source,
+        destination: step.destination,
+        result: outcome.status,
+        error: outcome.error,
+        undoToken,
+      });
+    }
     return {
       completed,
       failed: errors.length,
-      undoToken: completed > 0 ? token : null,
+      undoToken,
       errors,
     };
   }
@@ -494,7 +528,25 @@ function installStub({ fixture, ROOT }) {
       case "undo":
         return undo(args.token);
       case "journal_tail":
-        return [];
+        return journalEntries
+          .slice()
+          .reverse()
+          .slice(0, Math.min(args.limit ?? 500, 500));
+      case "root_settings":
+        return {
+          rootId: args.rootId,
+          path: ROOT.path,
+          automationEnabled: automationRoots.has(ROOT.path),
+        };
+      case "set_root_automation": {
+        if (args.enabled) automationRoots.add(ROOT.path);
+        else automationRoots.delete(ROOT.path);
+        return {
+          rootId: args.rootId,
+          path: ROOT.path,
+          automationEnabled: automationRoots.has(ROOT.path),
+        };
+      }
       default:
         throw new Error(`unexpected command: ${command}`);
     }
@@ -622,7 +674,7 @@ async function runPass(deviceScaleFactor) {
       ),
     );
   }
-  async function emitExternal({ paths, point, copy }) {
+  async function emitExternal({ paths, point, copy, approve = true }) {
     const before = await page.evaluate(() => ({
       plans: window.__TAURI_CALLS__.plans.length,
       applies: window.__TAURI_CALLS__.applies.length,
@@ -660,9 +712,7 @@ async function runPass(deviceScaleFactor) {
     );
     try {
       await page.waitForFunction(
-        (counts) =>
-          window.__TAURI_CALLS__.plans.length > counts.plans &&
-          window.__TAURI_CALLS__.applies.length > counts.applies,
+        (counts) => window.__TAURI_CALLS__.plans.length > counts.plans,
         before,
         { timeout: 8000 },
       );
@@ -681,6 +731,28 @@ async function runPass(deviceScaleFactor) {
       console.log("DEBUG after timeout", JSON.stringify(state, null, 2));
       throw error;
     }
+
+    const reviewOpen = await page.evaluate(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === false &&
+        document.querySelector(".plan-sheet") !== null,
+    );
+    if (reviewOpen && !approve) {
+      return page.evaluate(() => ({
+        plans: window.__TAURI_CALLS__.plans,
+        applies: window.__TAURI_CALLS__.applies,
+        reviewOpen: true,
+      }));
+    }
+    if (reviewOpen) {
+      await page.click('#sheet-footer button:has-text("Approve")');
+    }
+
+    await page.waitForFunction(
+      (counts) => window.__TAURI_CALLS__.applies.length > counts.applies,
+      before,
+      { timeout: 8000 },
+    );
     // Let runBatch's refresh and closing progress sheet finish before the next
     // batch: the sheet covers the window and would swallow the next drop.
     await page
@@ -696,7 +768,30 @@ async function runPass(deviceScaleFactor) {
     return page.evaluate(() => ({
       plans: window.__TAURI_CALLS__.plans,
       applies: window.__TAURI_CALLS__.applies,
+      reviewOpen: false,
     }));
+  }
+
+  async function approvePlanSheet() {
+    const before = await page.evaluate(
+      () => window.__TAURI_CALLS__.applies.length,
+    );
+    await page.click('#sheet-footer button:has-text("Approve")');
+    await page.waitForFunction(
+      (count) => window.__TAURI_CALLS__.applies.length > count,
+      before,
+      { timeout: 8000 },
+    );
+    await page
+      .waitForFunction(
+        () =>
+          document.getElementById("progress-layer")?.hidden !== false &&
+          document.getElementById("sheet-layer")?.hidden !== false,
+        undefined,
+        { timeout: 8000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(150);
   }
 
   /** Resolve a group header that a halved x coordinate would not hit. */
@@ -751,21 +846,29 @@ async function runPass(deviceScaleFactor) {
     check(`${prefix}: empty canvas targets the open root`, false, "no empty canvas point");
   }
 
-  // A drop with a duplicate basename warns when no conflict sheet opens.
+  // A duplicate drop reviews in the Plan Sheet instead of a bare toast.
   const warningReport = await emitExternal({
     paths: [`${R}/../incoming/a/same.txt`, `${R}/../incoming/b/same.txt`],
     point: canvasPoint ?? externalTarget?.point,
     copy: false,
+    approve: false,
   });
   const warningPlan = warningReport.plans.at(-1);
-  const warningToast = await page.evaluate(
-    () => document.getElementById("toast-text")?.textContent ?? "",
-  );
+  const warningView = await page.evaluate(() => ({
+    sheetTitle: document.getElementById("sheet-title")?.textContent ?? "",
+    rows: document.querySelectorAll(".plan-row").length,
+    warnings: document.querySelector(".sheet__warnings")?.textContent ?? "",
+  }));
   check(
-    `${prefix}: plan warnings are visible without a conflict sheet`,
-    warningPlan?.items?.length === 2 && warningToast.includes("duplicate drop"),
-    { items: warningPlan?.items, toast: warningToast },
+    `${prefix}: warning-only plans review in the Plan Sheet`,
+    warningReport.reviewOpen === true &&
+      warningPlan?.items?.length === 2 &&
+      warningView.sheetTitle === "Review plan" &&
+      warningView.rows === 1 &&
+      warningView.warnings.includes("duplicate drop"),
+    { items: warningPlan?.items, ...warningView },
   );
+  await approvePlanSheet();
 
   // Five-item multi-select, one plan, one undo.
   await page.click("#btn-files");
@@ -892,17 +995,19 @@ async function runPass(deviceScaleFactor) {
     { afterDescendant, plansBefore, toast: descendantToast },
   );
 
-  // Conflict sheet: Keep Both is the default and re-plans with a free name.
-  await page.evaluate(() => window.foldgraph.store.clearSelection());
-  await page.click(`[data-path="${R}/Conflict.txt"]`);
-  const workHeader2 = await page
-    .locator(`[data-path="${R}/Work"] .dir-group__header`)
-    .boundingBox();
-  const conflictRow = await page
-    .locator(`[data-path="${R}/Conflict.txt"]`)
-    .first()
-    .boundingBox();
-  if (workHeader2 && conflictRow) {
+  // Plan Sheet: review every step, reject without mutating, then approve
+  // Keep Both and verify the re-plan used a free name.
+  async function openConflictPlanSheet() {
+    await page.evaluate(() => window.foldgraph.store.clearSelection());
+    await page.click(`[data-path="${R}/Conflict.txt"]`);
+    const workHeader = await page
+      .locator(`[data-path="${R}/Work"] .dir-group__header`)
+      .boundingBox();
+    const conflictRow = await page
+      .locator(`[data-path="${R}/Conflict.txt"]`)
+      .first()
+      .boundingBox();
+    if (!workHeader || !conflictRow) return false;
     await page.mouse.move(
       conflictRow.x + conflictRow.width / 2,
       conflictRow.y + conflictRow.height / 2,
@@ -914,21 +1019,95 @@ async function runPass(deviceScaleFactor) {
       { steps: 3 },
     );
     await page.mouse.move(
-      workHeader2.x + workHeader2.width / 2,
-      workHeader2.y + workHeader2.height / 2,
+      workHeader.x + workHeader.width / 2,
+      workHeader.y + workHeader.height / 2,
       { steps: 8 },
     );
     await page.mouse.up();
-    await page.waitForSelector(".conflict-row", { timeout: 5000 });
+    await page.waitForSelector(".plan-row", { timeout: 5000 });
+    return true;
   }
-  const keepBothActive = await page.evaluate(() => {
-    const row = document.querySelector(".conflict-row");
-    return row?.querySelector(".conflict-choice.is-active")?.textContent ?? null;
-  });
-  check(`${prefix}: conflict sheet defaults to Keep Both`, keepBothActive === "Keep Both", keepBothActive);
-  await page.click('.conflict-choice-group .conflict-choice:has-text("Keep Both")');
-  await page.click('#sheet-footer button:has-text("Continue")');
-  await page.waitForTimeout(700);
+
+  const planSheetOpened = await openConflictPlanSheet();
+  const planView = await page.evaluate(() => ({
+    title: document.getElementById("sheet-title")?.textContent ?? "",
+    rows: document.querySelectorAll(".plan-row").length,
+    badge: document.querySelector(".plan-row__badge")?.textContent ?? "",
+    active: document.querySelector(".plan-choice.is-active")?.textContent ?? "",
+    meta: document.querySelector(".plan-row__meta")?.textContent ?? "",
+    approveEnabled: [...document.querySelectorAll("#sheet-footer button")].some(
+      (button) => button.textContent === "Approve" && !button.disabled,
+    ),
+  }));
+  check(
+    `${prefix}: Plan Sheet shows source, destination, bytes, conflict, and defaults to Keep Both`,
+    planSheetOpened &&
+      planView.title === "Review plan" &&
+      planView.rows >= 1 &&
+      planView.badge === "Already exists" &&
+      planView.active === "Keep Both" &&
+      planView.meta.includes("involved") &&
+      planView.approveEnabled,
+    planView,
+  );
+
+  await page.hover(".plan-row");
+  const highlighted = await page.evaluate(
+    ({ source, destination }) => ({
+      source: document
+        .querySelector(`.file-row[data-path="${source}"], .dir-group[data-path="${source}"]`)
+        ?.classList.contains("is-plan-source"),
+      destination: document
+        .querySelector(
+          `.file-row[data-path="${destination}"], .dir-group[data-path="${destination}"]`,
+        )
+        ?.classList.contains("is-plan-destination"),
+    }),
+    { source: `${R}/Conflict.txt`, destination: `${R}/Work/Conflict.txt` },
+  );
+  check(
+    `${prefix}: hovering a plan row highlights source and destination nodes`,
+    highlighted.source === true && highlighted.destination === true,
+    highlighted,
+  );
+  await page.hover("#sheet-footer");
+  const highlightCleared = await page.evaluate(
+    () => document.querySelectorAll(".is-plan-source, .is-plan-destination").length,
+  );
+  check(
+    `${prefix}: leaving the plan row clears the graph highlight`,
+    highlightCleared === 0,
+    highlightCleared,
+  );
+
+  const appliesBeforeReject = await page.evaluate(
+    () => window.__TAURI_CALLS__.applies.length,
+  );
+  await page.click('#sheet-footer button:has-text("Reject")');
+  await page.waitForTimeout(250);
+  const rejected = await page.evaluate(
+    ({ root, work }) => ({
+      applies: window.__TAURI_CALLS__.applies.length,
+      sheetHidden: document.getElementById("sheet-layer")?.hidden === true,
+      source: window.__FAKE__.exists(`${root}/Conflict.txt`),
+      destination: window.__FAKE__.exists(`${work}/Conflict.txt`),
+      highlighted: document.querySelectorAll(".is-plan-source, .is-plan-destination").length,
+    }),
+    { root: R, work: `${R}/Work` },
+  );
+  check(
+    `${prefix}: Reject leaves both files untouched and applies nothing`,
+    rejected.applies === appliesBeforeReject &&
+      rejected.sheetHidden &&
+      rejected.source &&
+      rejected.destination &&
+      rejected.highlighted === 0,
+    { appliesBeforeReject, ...rejected },
+  );
+
+  const reopened = await openConflictPlanSheet();
+  await page.click('.plan-choice-group .plan-choice:has-text("Keep Both")');
+  await approvePlanSheet();
   const keepPlan = await page.evaluate(() =>
     [...window.__TAURI_CALLS__.plans]
       .reverse()
@@ -938,14 +1117,44 @@ async function runPass(deviceScaleFactor) {
           plan.ops?.some((operation) => operation.destinationName),
       ),
   );
+  const keepOutcome = await page.evaluate(
+    (work) => ({
+      original: window.__FAKE__.list(work).some((entry) => entry.name === "Conflict.txt"),
+      copy: window.__FAKE__.list(work).some((entry) => entry.name === "Conflict 2.txt"),
+    }),
+    `${R}/Work`,
+  );
   check(
-    `${prefix}: Keep Both re-plans with a free destinationName`,
-    Boolean(keepPlan) &&
+    `${prefix}: Approve Keep Both re-plans with a free destinationName and applies it`,
+    reopened &&
+      Boolean(keepPlan) &&
       keepPlan.ops.some(
         (operation) => operation.destinationName === "Conflict 2.txt",
-      ),
-    keepPlan?.ops,
+      ) &&
+      keepOutcome.original &&
+      keepOutcome.copy,
+    { ops: keepPlan?.ops, ...keepOutcome },
   );
+
+  // The journal is read-only and lists plan ids, results, and undo tokens.
+  await page.click("#btn-journal");
+  await page.waitForSelector(".journal-row", { timeout: 5000 });
+  const journalView = await page.evaluate(() => ({
+    title: document.getElementById("sheet-title")?.textContent ?? "",
+    rows: document.querySelectorAll(".journal-row").length,
+    text: document.querySelector(".journal-list")?.textContent ?? "",
+  }));
+  check(
+    `${prefix}: Journal lists recent entries with plan, result, and undo token`,
+    journalView.title === "Journal" &&
+      journalView.rows > 0 &&
+      journalView.text.includes("Plan: plan-") &&
+      journalView.text.includes("Undo: undo-") &&
+      journalView.text.includes("completed"),
+    journalView,
+  );
+  await page.click('#sheet-footer button:has-text("Close")');
+  await page.waitForTimeout(150);
 
   // Context menu has the nine T5 actions.
   await page.click(`[data-path="${R}/Archive"]`, { button: "right" });

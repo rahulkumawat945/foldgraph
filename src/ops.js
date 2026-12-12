@@ -24,8 +24,9 @@ const MAX_HISTORY = 20;
  * @param {(command: string, args?: object) => Promise<any>} options.invoke
  * @param {() => string | null} options.getRootId
  * @param {(mapping: { moves?: { from: string, to: string }[], remove?: string[] }) => Promise<void>} options.refreshAfter
+ * @param {(highlight: { sources: string[], destinations: string[] } | null) => void} [options.onPlanHighlight]
  */
-export function createOperations({ invoke, getRootId, refreshAfter }) {
+export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighlight }) {
   /** @type {{ token: string, request: any, label: string, moves: { from: string, to: string }[] }[]} */
   const undoStack = [];
   /** @type {{ token: string, request: any, label: string, moves: { from: string, to: string }[] }[]} */
@@ -96,9 +97,9 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
   }
 
   /**
-   * Turn the conflict-sheet decisions into a re-planned request. Replace
-   * first moves the existing destination to Trash (confirmed, not undoable),
-   * then the surviving operations are planned again.
+   * Turn the Plan Sheet decisions into a re-planned request. Replace first
+   * moves the existing destination to Trash (confirmed, not undoable), then
+   * the surviving operations are planned again.
    */
   async function resolveConflicts(request, plan, decisions) {
     const replaceIndexes = [...decisions.entries()]
@@ -257,12 +258,14 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
     try {
       let plan = await planRequest(request);
 
-      const invalid = plan.steps.find((step) => step.conflict === "invalidName");
-      if (invalid) {
+      const invalidStep = plan.steps.find(
+        (step) => step.conflict === "invalidName",
+      );
+      if (invalidStep && request.inline) {
         const message =
-          invalid.warning ??
-          `“${baseName(invalid.destination || invalid.source)}” is not a valid name.`;
-        if (!request.inline) ui.showToast(message, null, "error");
+          invalidStep.warning ??
+          `“${baseName(invalidStep.destination || invalidStep.source)}” is not a valid name.`;
+        ui.showToast(message, null, "error");
         return { ok: false, invalidName: message };
       }
 
@@ -276,13 +279,20 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
         }
       }
 
-      const conflicts = plan.steps
-        .map((step, index) => ({ step, index }))
-        .filter((entry) => entry.step.conflict === "exists");
+      const hasExists = plan.steps.some(
+        (step) => step.conflict === "exists",
+      );
+      // The Plan Sheet is the review surface for anything ambiguous: conflicts,
+      // plan warnings, and per-step warnings. Clean drags keep the M2 path, and
+      // inline rename/new-folder keep their editor flow.
+      const reviewed =
+        !request.inline &&
+        (plan.steps.some((step) => step.conflict || step.warning) ||
+          (plan.warnings ?? []).length > 0);
       let finalRequest = request;
 
-      if (conflicts.length > 0) {
-        if (request.rejectConflicts) {
+      if (reviewed) {
+        if (hasExists && request.rejectConflicts) {
           ui.showToast(
             "The folder changed since the last undo, so redo was cancelled.",
             null,
@@ -291,23 +301,31 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
           await refreshAfter({});
           return { ok: false };
         }
-        const resolution = await ui.showConflictSheet({ plan, conflicts });
-        if (resolution.cancelled) return { ok: false };
-        const resolved = await resolveConflicts(
-          request,
+        const resolution = await ui.showPlanSheet({
           plan,
-          resolution.decisions,
-        );
-        if (!resolved) return { ok: false };
-        finalRequest = resolved.request;
-        plan = await planRequest(finalRequest);
-        if (plan.steps.some((step) => step.conflict === "exists")) {
-          ui.showToast(
-            "The destinations changed while resolving conflicts. Nothing was applied.",
-            null,
-            "error",
-          );
+          onHighlight: (highlight) => onPlanHighlight?.(highlight),
+        });
+        if (!resolution.approved) {
+          onPlanHighlight?.(null);
           return { ok: false };
+        }
+        if (hasExists) {
+          const resolved = await resolveConflicts(
+            request,
+            plan,
+            resolution.decisions,
+          );
+          if (!resolved) return { ok: false };
+          finalRequest = resolved.request;
+          plan = await planRequest(finalRequest);
+          if (plan.steps.some((step) => step.conflict === "exists")) {
+            ui.showToast(
+              "The destinations changed while resolving conflicts. Nothing was applied.",
+              null,
+              "error",
+            );
+            return { ok: false };
+          }
         }
       }
 
@@ -319,11 +337,11 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
       });
       const { statuses, unlisten } = await listenProgress(plan, progressSheet);
 
-      // The conflict sheet already renders plan warnings beside the decisions.
-      // When it never opened (no `exists` conflict), a dropped duplicate or a
+      // The Plan Sheet already renders plan warnings beside the decisions.
+      // When it never opened (a clean batch), a dropped duplicate or a
       // same-folder item would otherwise disappear without a trace; carry the
       // first warning into the batch's closing toast instead.
-      const warnings = conflicts.length > 0 ? [] : plan.warnings ?? [];
+      const warnings = reviewed ? [] : plan.warnings ?? [];
       const warningNote =
         warnings.length > 0
           ? `${warnings[0]}${warnings.length > 1 ? ` (+${warnings.length - 1} more)` : ""}`
@@ -608,6 +626,14 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
     }
   }
 
+  /**
+   * Newest-first journal entries for the read-only Journal sheet.
+   * @param {number} [limit]
+   */
+  function journal(limit = 200) {
+    return invoke("journal_tail", { limit });
+  }
+
   return {
     moveSelection,
     importBatch,
@@ -618,6 +644,7 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
     trashSelection,
     undo,
     redo,
+    journal,
     notifyHistory,
     resetHistory() {
       undoStack.length = 0;

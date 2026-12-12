@@ -21,6 +21,21 @@ const PLATFORM_NAMES = {
   web: "Web",
 };
 
+const OPERATION_LABELS = {
+  move: "Move",
+  copy: "Copy",
+  rename: "Rename",
+  mkdir: "New folder",
+  trash: "Move to Trash",
+};
+
+const CONFLICT_LABELS = {
+  exists: "Already exists",
+  caseOnly: "Case-only rename",
+  crossVolume: "Cross-volume",
+  invalidName: "Invalid name",
+};
+
 let toastTimer = null;
 
 /** Platform key used for CSS hooks such as the macOS overlay title bar. */
@@ -759,90 +774,72 @@ export function showConfirmSheet({
 }
 
 /**
- * Conflict resolution sheet. One row per blocked step, defaulting to Keep
- * Both. Resolves `{ cancelled: true }` or `{ cancelled: false, decisions }`
- * where decisions maps step index to "keep" | "replace" | "skip".
- * @param {{ plan: any, conflicts: { index: number, step: any }[] }} options
+ * Plan review sheet. Every planned step is a source → destination row with
+ * operation, bytes, conflict, and warning. Rows with an `exists` conflict can
+ * choose Keep Both / Replace / Skip, with Apply to all. Approve resolves with
+ * the decisions so the caller re-plans and applies; the sheet never mutates.
+ *
+ * @param {{ plan: any, onHighlight?: (highlight: { sources: string[], destinations: string[] } | null) => void }} options
+ * @returns {Promise<{ approved: boolean, decisions: Map<number, string> }>}
  */
-export function showConflictSheet({ plan, conflicts }) {
+export function showPlanSheet({ plan, onHighlight }) {
   return new Promise((resolve) => {
     let settled = false;
+    const steps = plan?.steps ?? [];
     const decisions = new Map();
-    for (const conflict of conflicts) decisions.set(conflict.index, "keep");
+    for (const index of steps.keys()) decisions.set(index, "keep");
+    const existsRows = steps
+      .map((step, index) => ({ step, index }))
+      .filter((entry) => entry.step.conflict === "exists");
+    const invalid = steps.some((step) => step.conflict === "invalidName");
 
-    const finish = (cancelled) => {
+    const finish = (approved) => {
       if (settled) return;
       settled = true;
+      onHighlight?.(null);
       closeSheet();
-      resolve(
-        cancelled
-          ? { cancelled: true, decisions: null }
-          : { cancelled: false, decisions: new Map(decisions) },
-      );
+      resolve({ approved, decisions: new Map(decisions) });
     };
 
     const body = document.createElement("div");
-    body.className = "conflict-sheet";
+    body.className = "plan-sheet";
+
+    const totalBytes = steps.reduce(
+      (sum, step) => sum + (step.sourceBytes ?? 0),
+      0,
+    );
     const intro = document.createElement("p");
     intro.className = "sheet__message";
     intro.textContent =
-      "These destinations already exist. Keep Both makes a new name, Replace moves the existing item to Trash, and Skip leaves it alone.";
+      `${plural(steps.length, "step")} planned` +
+      (totalBytes > 0 ? ` · ${formatBytes(totalBytes)} involved` : "") +
+      ". Nothing is applied until you approve.";
     body.appendChild(intro);
 
-    const all = document.createElement("div");
-    all.className = "conflict-all";
-    const allLabel = document.createElement("span");
-    allLabel.className = "conflict-all__label";
-    allLabel.textContent = "Apply to all";
-    all.appendChild(allLabel);
-    const allButtons = new Map();
-    for (const [value, label] of [
-      ["keep", "Keep Both"],
-      ["replace", "Replace"],
-      ["skip", "Skip"],
-    ]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "conflict-choice";
-      button.textContent = label;
-      button.addEventListener("click", () => {
-        for (const conflict of conflicts) setDecision(conflict.index, value);
-        for (const [key, candidate] of allButtons) {
-          candidate.classList.toggle("is-active", key === value);
-        }
-      });
-      allButtons.set(value, button);
-      all.appendChild(button);
+    if (plan?.warnings?.length) {
+      const notes = document.createElement("ul");
+      notes.className = "sheet__warnings";
+      for (const text of plan.warnings.slice(0, 5)) {
+        const item = document.createElement("li");
+        item.textContent = text;
+        notes.appendChild(item);
+      }
+      body.appendChild(notes);
     }
-    body.appendChild(all);
 
-    const list = document.createElement("div");
-    list.className = "conflict-list";
-    const rowButtons = new Map();
-    for (const conflict of conflicts) {
-      const step = conflict.step;
-      const row = document.createElement("div");
-      row.className = "conflict-row";
+    const highlightFor = (step) => ({
+      sources: step.source ? [step.source] : [],
+      destinations: step.destination ? [step.destination] : [],
+    });
 
-      const info = document.createElement("div");
-      info.className = "conflict-row__info";
-      const name = document.createElement("span");
-      name.className = "conflict-row__name";
-      name.textContent = baseName(step.source || step.destination);
-      name.title = step.source;
-      const detail = document.createElement("span");
-      detail.className = "conflict-row__detail";
-      detail.textContent = `→ ${step.destination}`;
-      detail.title = step.destination;
-      const badge = document.createElement("span");
-      badge.className = "conflict-row__badge";
-      badge.textContent =
-        step.conflict === "invalidName" ? "Invalid name" : "Already exists";
-      info.append(name, detail, badge);
-
-      const choices = document.createElement("div");
-      choices.className = "conflict-choice-group";
-      const buttons = new Map();
+    let allButtons = new Map();
+    if (existsRows.length > 1) {
+      const all = document.createElement("div");
+      all.className = "plan-all";
+      const allLabel = document.createElement("span");
+      allLabel.className = "plan-all__label";
+      allLabel.textContent = "Apply to all";
+      all.appendChild(allLabel);
       for (const [value, label] of [
         ["keep", "Keep Both"],
         ["replace", "Replace"],
@@ -850,16 +847,117 @@ export function showConflictSheet({ plan, conflicts }) {
       ]) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "conflict-choice";
+        button.className = "plan-choice";
         button.textContent = label;
-        button.setAttribute("aria-pressed", String(value === "keep"));
-        if (value === "keep") button.classList.add("is-active");
-        button.addEventListener("click", () => setDecision(conflict.index, value));
-        buttons.set(value, button);
-        choices.appendChild(button);
+        button.addEventListener("click", () => {
+          for (const entry of existsRows) setDecision(entry.index, value);
+          syncAllButtons();
+        });
+        allButtons.set(value, button);
+        all.appendChild(button);
       }
-      rowButtons.set(conflict.index, buttons);
-      row.append(info, choices);
+      body.appendChild(all);
+    }
+
+    const list = document.createElement("div");
+    list.className = "plan-list";
+    /** @type {Map<number, Map<string, HTMLButtonElement>>} */
+    const rowButtons = new Map();
+    for (const [index, step] of steps.entries()) {
+      const row = document.createElement("div");
+      row.className = "plan-row";
+      row.dataset.index = String(index);
+      row.tabIndex = 0;
+      if (step.conflict) row.classList.add(`is-${step.conflict}`);
+
+      const main = document.createElement("div");
+      main.className = "plan-row__main";
+
+      const head = document.createElement("div");
+      head.className = "plan-row__head";
+      const operation = document.createElement("span");
+      operation.className = "plan-row__operation";
+      operation.textContent = OPERATION_LABELS[step.operation?.kind] ?? step.operation?.kind ?? "Change";
+      const name = document.createElement("span");
+      name.className = "plan-row__name";
+      name.textContent =
+        baseName(step.source || step.destination) || step.operation?.name || "folder";
+      name.title = step.source || step.destination;
+      head.append(operation, name);
+      if (step.conflict) {
+        const badge = document.createElement("span");
+        badge.className = "plan-row__badge";
+        badge.textContent = CONFLICT_LABELS[step.conflict] ?? step.conflict;
+        head.appendChild(badge);
+      }
+      main.appendChild(head);
+
+      const paths = document.createElement("div");
+      paths.className = "plan-row__paths";
+      const from = document.createElement("span");
+      from.className = "plan-row__path";
+      from.textContent = step.source || "New";
+      from.title = step.source;
+      const arrow = document.createElement("span");
+      arrow.className = "plan-row__arrow";
+      arrow.textContent = "→";
+      const to = document.createElement("span");
+      to.className = "plan-row__path";
+      to.textContent = step.destination || "Trash";
+      to.title = step.destination;
+      paths.append(from, arrow, to);
+      main.appendChild(paths);
+
+      const meta = document.createElement("div");
+      meta.className = "plan-row__meta";
+      meta.textContent =
+        step.sourceBytes != null
+          ? `${formatBytes(step.sourceBytes)} involved`
+          : step.operation?.kind === "mkdir"
+            ? "New folder"
+            : "Folder or link";
+      main.appendChild(meta);
+
+      if (step.warning) {
+        const warning = document.createElement("p");
+        warning.className = "plan-row__warning";
+        warning.textContent = step.warning;
+        main.appendChild(warning);
+      }
+      row.appendChild(main);
+
+      if (step.conflict === "exists") {
+        const choices = document.createElement("div");
+        choices.className = "plan-choice-group";
+        const buttons = new Map();
+        for (const [value, label] of [
+          ["keep", "Keep Both"],
+          ["replace", "Replace"],
+          ["skip", "Skip"],
+        ]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "plan-choice";
+          button.textContent = label;
+          button.setAttribute("aria-pressed", String(value === "keep"));
+          if (value === "keep") button.classList.add("is-active");
+          button.addEventListener("click", () => {
+            setDecision(index, value);
+            syncAllButtons();
+          });
+          buttons.set(value, button);
+          choices.appendChild(button);
+        }
+        rowButtons.set(index, buttons);
+        row.appendChild(choices);
+      }
+
+      const show = () => onHighlight?.(highlightFor(step));
+      const clear = () => onHighlight?.(null);
+      row.addEventListener("pointerenter", show);
+      row.addEventListener("pointerleave", clear);
+      row.addEventListener("focusin", show);
+      row.addEventListener("focusout", clear);
       list.appendChild(row);
     }
     body.appendChild(list);
@@ -885,30 +983,163 @@ export function showConflictSheet({ plan, conflicts }) {
       );
     }
 
-    const footer = [
-      sheetButton("Cancel", { onClick: () => finish(true) }),
-      sheetButton("Continue", { primary: true, onClick: () => finish(false) }),
-    ];
+    function syncAllButtons() {
+      for (const [value, button] of allButtons) {
+        const active = existsRows.every(
+          (entry) => decisions.get(entry.index) === value,
+        );
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-pressed", String(active));
+      }
+    }
+
+    const approve = sheetButton("Approve", {
+      primary: true,
+      onClick: () => finish(true),
+    });
+    if (invalid) {
+      approve.disabled = true;
+      approve.title = "Fix the invalid name before approving this plan.";
+    }
+    const footer = [sheetButton("Reject", { onClick: () => finish(false) }), approve];
+
     openSheet({
-      title: `Resolve ${conflicts.length} conflict${conflicts.length === 1 ? "" : "s"}`,
+      title: "Review plan",
       body,
       footer,
       dismissible: true,
-      onDismiss: () => finish(true),
+      onDismiss: () => finish(false),
     });
-    // The intro mentions plan warnings count without rendering a second list.
-    if (plan?.warnings?.length) {
-      const notes = document.createElement("ul");
-      notes.className = "sheet__warnings";
-      for (const text of plan.warnings.slice(0, 5)) {
-        const item = document.createElement("li");
-        item.textContent = text;
-        notes.appendChild(item);
-      }
-      body.appendChild(notes);
-    }
   });
 }
+
+/**
+ * Read-only journal sheet. `load` is called on open and on Refresh and must
+ * return newest-first `JournalEntry` rows; the view never writes.
+ * @param {{ load: () => Promise<any[]> }} options
+ */
+export function showJournalSheet({ load }) {
+  let closed = false;
+  const body = document.createElement("div");
+  body.className = "journal-sheet";
+  const intro = document.createElement("p");
+  intro.className = "sheet__message";
+  intro.textContent =
+    "Every attempted step, newest first. The journal is append-only and this view is read-only.";
+  const list = document.createElement("div");
+  list.className = "journal-list";
+  body.append(intro, list);
+
+  const refreshButton = sheetButton("Refresh", {
+    onClick: () => {
+      void refresh();
+    },
+  });
+  const footer = [
+    refreshButton,
+    sheetButton("Close", { primary: true, onClick: () => closeSheet() }),
+  ];
+  openSheet({
+    title: "Journal",
+    body,
+    footer,
+    dismissible: true,
+    onDismiss: () => {
+      closed = true;
+    },
+  });
+
+  function renderEntries(entries) {
+    list.replaceChildren();
+    if (!entries || entries.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "journal-empty";
+      empty.textContent = "No operations have been applied yet.";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const entry of entries) {
+      const row = document.createElement("div");
+      row.className = "journal-row";
+      if (entry.result === "failed") row.classList.add("is-failed");
+
+      const head = document.createElement("div");
+      head.className = "journal-row__head";
+      const time = document.createElement("span");
+      time.className = "journal-row__time";
+      time.textContent = formatJournalTime(entry.timestamp);
+      time.title = entry.timestamp ?? "";
+      const operation = document.createElement("span");
+      operation.className = "journal-row__operation";
+      operation.textContent =
+        OPERATION_LABELS[entry.operation] ?? entry.operation ?? "Change";
+      const result = document.createElement("span");
+      result.className = "journal-row__result";
+      result.textContent = entry.result ?? "—";
+      head.append(time, operation, result);
+
+      const paths = document.createElement("div");
+      paths.className = "journal-row__paths";
+      paths.textContent = `${entry.source || "—"} → ${entry.destination || "Trash"}`;
+      paths.title = paths.textContent;
+
+      const meta = document.createElement("div");
+      meta.className = "journal-row__meta";
+      const parts = [`Actor: ${entry.actor || "—"}`, `Plan: ${entry.planId || "—"}`];
+      if (entry.undoToken) parts.push(`Undo: ${entry.undoToken}`);
+      meta.textContent = parts.join(" · ");
+
+      row.append(head, paths, meta);
+      if (entry.error) {
+        const error = document.createElement("p");
+        error.className = "journal-row__error";
+        error.textContent = entry.error;
+        row.appendChild(error);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  async function refresh() {
+    if (closed) return;
+    refreshButton.disabled = true;
+    list.replaceChildren();
+    const loading = document.createElement("p");
+    loading.className = "journal-empty";
+    loading.textContent = "Loading…";
+    list.appendChild(loading);
+    try {
+      const entries = await load();
+      if (closed) return;
+      renderEntries(entries);
+    } catch (error) {
+      if (closed) return;
+      const note = document.createElement("p");
+      note.className = "sheet__message sheet__message--error";
+      note.textContent = String(error?.message ?? error);
+      list.replaceChildren(note);
+    } finally {
+      if (!closed) refreshButton.disabled = false;
+    }
+  }
+
+  void refresh();
+}
+
+/** Short local timestamp for the journal; the raw RFC3339 value is the title. */
+function formatJournalTime(value) {
+  const date = new Date(value ?? "");
+  if (Number.isNaN(date.getTime())) return value || "—";
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(date);
+}
+
 
 /**
  * Pick a destination folder for Move To….
