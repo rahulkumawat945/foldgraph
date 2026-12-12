@@ -241,15 +241,11 @@ fn cross_volume_move_copies_verifies_then_trashes_the_source() {
         Strategy::Move { cross_volume: true }
     ));
 
-    let outcome = run(
-        &tree,
-        &stored,
-        &trash,
-        &AtomicBool::new(false),
-        &mut Vec::new(),
-    )
-    .expect("apply cross-volume");
+    let mut events = Vec::new();
+    let outcome = run(&tree, &stored, &trash, &AtomicBool::new(false), &mut events)
+        .expect("apply cross-volume");
     assert_eq!(outcome.result.completed, 1);
+    assert!(events.iter().all(|event| event.cross_volume));
     assert!(!tree.path().join("src").exists());
     assert_eq!(
         fs::read(tree.path().join("target/src/deep/one.txt")).expect("copied one"),

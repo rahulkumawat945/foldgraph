@@ -5,9 +5,11 @@ mod fixtures;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use fixtures::TestDir;
 use foldgraph::core::plan::{Conflict, Operation};
+use foldgraph::core::watch::FsSink;
 use foldgraph::state::AppState;
 
 fn text(path: &Path) -> String {
@@ -209,4 +211,83 @@ fn unknown_plans_and_tokens_fail_with_readable_errors() {
         .apply_plan(&info.root_id, "missing-plan", "robot", "robot", |_| {})
         .expect_err("unknown approval");
     assert!(error.contains("unknown approval"), "error: {error}");
+}
+
+#[test]
+fn deleting_the_open_root_errors_but_close_still_succeeds() {
+    let tree = TestDir::new("flow-root-gone");
+    tree.file("a.txt", b"a");
+    let data = TestDir::new("flow-root-gone-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+
+    fs::remove_dir_all(tree.path()).expect("delete the root");
+
+    let error = state
+        .list_children(&info.root_id, &text(tree.path()))
+        .expect_err("the root is gone");
+    assert!(
+        error.contains("does not exist")
+            || error.to_lowercase().contains("no such file")
+            || error.to_lowercase().contains("cannot access"),
+        "unexpected error: {error}"
+    );
+    state
+        .close_root(&info.root_id)
+        .expect("closing a vanished root still succeeds");
+}
+
+#[test]
+fn watch_dirs_registers_the_root_and_children_and_close_clears_them() {
+    let tree = TestDir::new("flow-watch");
+    let alpha = tree.dir("alpha");
+    let beta = tree.dir("beta");
+    let data = TestDir::new("flow-watch-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+    let sink: FsSink = Arc::new(|_| {});
+
+    // Duplicate input is deduped; the root is always included.
+    let watched = state
+        .watch_dirs(
+            &info.root_id,
+            &[text(&alpha), text(&alpha), text(&beta), text(&alpha)],
+            Arc::clone(&sink),
+        )
+        .expect("register watches");
+    let root_path = fs::canonicalize(tree.path()).expect("canonical root");
+    let alpha_path = fs::canonicalize(&alpha).expect("canonical alpha");
+    let beta_path = fs::canonicalize(&beta).expect("canonical beta");
+    assert_eq!(watched.len(), 3, "root + alpha + beta: {watched:?}");
+    assert!(watched.contains(&root_path));
+    assert!(watched.contains(&alpha_path));
+    assert!(watched.contains(&beta_path));
+
+    state.close_root(&info.root_id).expect("close");
+    assert!(
+        state.watched_dirs(&info.root_id).is_empty(),
+        "close drops the watcher"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_dirs_skips_symlinked_directories() {
+    let tree = TestDir::new("flow-watch-link");
+    let alpha = tree.dir("alpha");
+    let link = tree.symlink(&alpha, "link");
+    let data = TestDir::new("flow-watch-link-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+    let sink: FsSink = Arc::new(|_| {});
+
+    let watched = state
+        .watch_dirs(&info.root_id, &[text(&link), text(&alpha)], sink)
+        .expect("register watches");
+    let link_path = fs::canonicalize(&link).expect("canonical link target");
+    assert!(
+        watched.contains(&link_path),
+        "the link's target is watched because alpha was also requested"
+    );
+    assert!(!watched.contains(&link), "the link itself is never watched");
 }

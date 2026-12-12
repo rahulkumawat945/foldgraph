@@ -512,9 +512,13 @@ export function hideToast() {
 }
 
 /**
- * Show the root-recovery banner, or hide it with `null`.
- * @param {{ kind: string, message: string } | null} banner
- * @param {{ onLocate: () => void, onClose: () => void }} handlers
+ * Show the banner with data-driven actions, or hide it with `null`.
+ *
+ * Pass `banner.actions` for Recovery flows (`Grant Access`, `Dismiss`);
+ * without them the root-recovery `Locate`/`Close` pair is used.
+ *
+ * @param {{ kind: string, message: string, area?: string, actions?: { label: string, primary?: boolean, onClick?: () => void }[] } | null} banner
+ * @param {{ onLocate?: () => void, onClose?: () => void }} handlers
  */
 export function showBanner(banner, handlers = {}) {
   const element = document.getElementById("banner");
@@ -525,26 +529,37 @@ export function showBanner(banner, handlers = {}) {
   }
 
   element.replaceChildren();
+  element.classList.toggle("banner--permission", banner.kind === "permission");
   const glyph = document.createElement("span");
   glyph.className = "banner__icon";
-  glyph.innerHTML = iconSvg(banner.kind === "missing" ? "locate" : "alert", 15);
+  const glyphName =
+    banner.kind === "missing"
+      ? "locate"
+      : banner.kind === "permission"
+        ? "lock"
+        : "alert";
+  glyph.innerHTML = iconSvg(glyphName, 15);
   const text = document.createElement("span");
   text.className = "banner__text";
   text.textContent = banner.message;
 
-  const locate = document.createElement("button");
-  locate.type = "button";
-  locate.className = "banner__button banner__button--primary";
-  locate.textContent = "Locate";
-  locate.addEventListener("click", () => handlers.onLocate?.());
+  const actions =
+    Array.isArray(banner.actions) && banner.actions.length > 0
+      ? banner.actions
+      : [
+          { label: "Locate", primary: true, onClick: handlers.onLocate },
+          { label: "Close", onClick: handlers.onClose },
+        ];
 
-  const close = document.createElement("button");
-  close.type = "button";
-  close.className = "banner__button";
-  close.textContent = "Close";
-  close.addEventListener("click", () => handlers.onClose?.());
-
-  element.append(glyph, text, locate, close);
+  element.append(glyph, text);
+  for (const action of actions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `banner__button${action.primary ? " banner__button--primary" : ""}`;
+    button.textContent = action.label;
+    button.addEventListener("click", () => action.onClick?.());
+    element.appendChild(button);
+  }
   element.hidden = false;
 }
 
@@ -1250,10 +1265,16 @@ export function openProgress({ plan, onStop }) {
     name.title = step.source || step.destination;
     const detail = document.createElement("span");
     detail.className = "progress-row__detail";
-    detail.textContent = "Waiting";
+    const crossVolume =
+      step.conflict === "crossVolume" ||
+      /cross(es)? volumes|copying, verifying/i.test(step.warning ?? "");
+    detail.textContent = crossVolume
+      ? "Copies, verifies, then trashes the source"
+      : "Waiting";
+    row.title = [step.source, step.destination].filter(Boolean).join(" → ");
     row.append(glyph, name, detail);
     list.appendChild(row);
-    rows.set(index, { row, glyph, detail });
+    rows.set(index, { row, glyph, detail, step, crossVolume });
   }
 
   title.textContent = `Applying ${plan.steps?.length ?? 0} item${plan.steps?.length === 1 ? "" : "s"}…`;
@@ -1282,7 +1303,7 @@ export function openProgress({ plan, onStop }) {
   };
   document.addEventListener("keydown", onKey, true);
 
-  function setStatus(index, status, error) {
+  function setStatus(index, status, error, crossVolume) {
     const row = rows.get(index);
     if (!row) return;
     row.row.classList.toggle("is-completed", status === "completed");
@@ -1290,11 +1311,14 @@ export function openProgress({ plan, onStop }) {
     row.row.classList.toggle("is-skipped", status === "skipped");
     if (status === "completed") {
       row.glyph.innerHTML = iconSvg("check", 12);
-      row.detail.textContent = "Done";
+      row.detail.textContent =
+        crossVolume || row.crossVolume ? "Copied and verified" : "Done";
     } else if (status === "failed") {
       row.glyph.innerHTML = iconSvg("alert", 12);
       row.detail.textContent = error || "Failed";
       row.detail.title = error || "";
+      const path = row.step?.source || row.step?.destination || "";
+      row.row.title = path ? `${path}\n${error || ""}` : error || "";
     } else if (status === "skipped") {
       row.glyph.innerHTML = iconSvg("minus", 12);
       row.detail.textContent = "Skipped";
@@ -1303,7 +1327,7 @@ export function openProgress({ plan, onStop }) {
 
   function update(progress) {
     if (closed) return;
-    setStatus(progress.index, progress.status, progress.error);
+    setStatus(progress.index, progress.status, progress.error, progress.crossVolume);
     if (progress.status === "completed") completed += 1;
     if (progress.status === "failed") failed += 1;
     const done = completed + failed;

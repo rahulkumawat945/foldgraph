@@ -6,16 +6,19 @@
 //! icon cache; M2 adds the operations engine.
 
 pub mod apply;
+pub mod errors;
 pub mod icons;
 pub mod inspect;
 pub mod journal;
 pub mod names;
 pub mod path_safety;
+pub mod permissions;
 pub mod plan;
 pub mod roots;
 pub mod scan;
 pub mod settings;
 pub mod undo;
+pub mod watch;
 
 /// Display name of the application.
 pub const APP_NAME: &str = "FoldGraph";

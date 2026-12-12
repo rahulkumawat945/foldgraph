@@ -14,6 +14,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
+use super::errors::describe_io;
 use super::path_safety::{PathSafetyError, RootDir};
 
 /// Number of entries a single listing returns by default. The total is still
@@ -96,7 +97,7 @@ impl fmt::Display for ScanError {
         match self {
             Self::Path(error) => write!(formatter, "{error}"),
             Self::Io { path, source } => {
-                write!(formatter, "cannot read {}: {source}", path.display())
+                formatter.write_str(&describe_io("cannot read", path, source))
             }
             Self::SymlinkDirectory(path) => write!(
                 formatter,
@@ -324,7 +325,7 @@ fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> N
     let file_type = match item.entry.file_type() {
         Ok(file_type) => file_type,
         Err(error) => {
-            node.error = Some(format!("cannot read entry type: {error}"));
+            node.error = Some(describe_io("cannot read entry type", &path, &error));
             return node;
         }
     };
@@ -333,7 +334,7 @@ fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> N
     let metadata = match item.entry.metadata() {
         Ok(metadata) => Some(metadata),
         Err(error) => {
-            node.error = Some(format!("cannot read {}: {error}", path.display()));
+            node.error = Some(describe_io("cannot read", &path, &error));
             None
         }
     };
@@ -362,7 +363,7 @@ fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> N
                     node.child_count = Some(count);
                 }
                 Err(error) => {
-                    node.error = Some(format!("cannot list {}: {error}", path.display()));
+                    node.error = Some(describe_io("cannot list", &path, &error));
                 }
             }
         }

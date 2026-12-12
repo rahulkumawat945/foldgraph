@@ -137,14 +137,19 @@ function installStub({ fixture, ROOT }) {
     applies: [],
     undos: [],
     nextNames: [],
+    lists: [],
+    watches: [],
+    privacy: 0,
   };
   const listeners = new Map();
   const plans = new Map();
   const drops = new Map();
   const undos = new Map();
+  const failures = new Map();
   const dirs = JSON.parse(JSON.stringify(fixture));
   const journalEntries = [];
   const automationRoots = new Set();
+  let permissionHint = null;
   let planSequence = 0;
   let undoSequence = 0;
 
@@ -480,10 +485,20 @@ function installStub({ fixture, ROOT }) {
       case "stop_plan":
         return null;
       case "list_children": {
+        calls.lists.push({ dir: args.dir });
+        if (failures.has(args.dir)) throw new Error(failures.get(args.dir));
         const nodes = dirs[args.dir];
         if (!nodes) throw new Error(`unknown dir: ${args.dir}`);
         return { nodes, total: nodes.length, truncated: false };
       }
+      case "watch_dirs":
+        calls.watches.push({ rootId: args.rootId, dirs: args.dirs });
+        return null;
+      case "permission_hint":
+        return permissionHint;
+      case "open_privacy_settings":
+        calls.privacy += 1;
+        return null;
       case "node_details":
         return {
           permissions: "rw-r--r--",
@@ -578,6 +593,20 @@ function installStub({ fixture, ROOT }) {
     exists,
     dirs: () => dirs,
     list: (dir) => dirs[dir] ?? [],
+    listCalls: () => calls.lists.map((call) => call.dir),
+    setFailure(dir, message) {
+      if (message == null) failures.delete(dir);
+      else failures.set(dir, message);
+    },
+    setPermissionHint(hint) {
+      permissionHint = hint ?? null;
+    },
+    addNode(entry) {
+      addNode(entry);
+    },
+    removeNode(target) {
+      removePath(target);
+    },
     recordDrop(paths) {
       const id = `drop-${drops.size + 1}`;
       drops.set(id, { paths });
@@ -1173,6 +1202,280 @@ async function runPass(deviceScaleFactor) {
     menuLabels,
   );
   await page.keyboard.press("Escape");
+
+  // The watcher set is the root plus expanded folders, never the whole tree.
+  const watchSet = await page.evaluate(
+    (root) => window.__TAURI_CALLS__.watches.at(-1) ?? null,
+    R,
+  );
+  check(
+    `${prefix}: watch set covers the root and expanded folders`,
+    Boolean(watchSet) &&
+      watchSet.dirs.includes(R) &&
+      watchSet.dirs.includes(`${R}/Work`) &&
+      watchSet.dirs.includes(`${R}/Photos`),
+    watchSet,
+  );
+
+  // An fs-changed event re-lists exactly the affected directory and patches
+  // the row in without a reload.
+  await page.evaluate(() => {
+    if (!window.foldgraph.state.filters.showFiles) {
+      document.getElementById("btn-files").click();
+    }
+  });
+  const workDir = `${R}/Work`;
+  const addMark = await page.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await page.evaluate(({ workDir }) => {
+    window.__FAKE__.addNode({
+      id: `${workDir}/watched.txt`,
+      parentId: workDir,
+      name: "watched.txt",
+      path: `${workDir}/watched.txt`,
+      kind: "file",
+      isSymlink: false,
+      isPackage: false,
+      isHidden: false,
+      hasChildren: null,
+      childCount: null,
+      size: 10,
+      modifiedAt: 1765000000,
+      error: null,
+    });
+    window.__emit("fs-changed", {
+      rootId: "root-1",
+      dir: workDir,
+      removed: false,
+    });
+  }, { workDir });
+  await page.waitForSelector(`[data-path="${workDir}/watched.txt"]`, {
+    timeout: 8000,
+  });
+  const addLists = await page.evaluate(
+    (mark) => window.__TAURI_CALLS__.lists.slice(mark).map((call) => call.dir),
+    addMark,
+  );
+  check(
+    `${prefix}: fs-changed re-lists only the changed directory`,
+    addLists.length === 1 && addLists[0] === workDir,
+    addLists,
+  );
+
+  const removeMark = await page.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await page.evaluate(({ workDir }) => {
+    window.__FAKE__.removeNode(`${workDir}/watched.txt`);
+    window.__emit("fs-changed", {
+      rootId: "root-1",
+      dir: workDir,
+      removed: false,
+    });
+  }, { workDir });
+  await page.waitForFunction(
+    (path) => !document.querySelector(`[data-path="${path}"]`),
+    `${workDir}/watched.txt`,
+    { timeout: 8000 },
+  );
+  const removeLists = await page.evaluate(
+    (mark) => window.__TAURI_CALLS__.lists.slice(mark).map((call) => call.dir),
+    removeMark,
+  );
+  check(
+    `${prefix}: an external delete removes the row and re-lists only its folder`,
+    removeLists.length === 1 && removeLists[0] === workDir,
+    removeLists,
+  );
+
+  // Focus re-lists root + expanded dirs, patches in place, and keeps the
+  // selection and the pan/zoom transform.
+  await page.click(`[data-path="${workDir}"] .dir-group__header`);
+  const transformBefore = await page.evaluate(
+    () => document.getElementById("world")?.style.transform ?? null,
+  );
+  const focusMark = await page.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await page.evaluate(({ photos }) => {
+    window.__FAKE__.addNode({
+      id: `${photos}/focus.txt`,
+      parentId: photos,
+      name: "focus.txt",
+      path: `${photos}/focus.txt`,
+      kind: "file",
+      isSymlink: false,
+      isPackage: false,
+      isHidden: false,
+      hasChildren: null,
+      childCount: null,
+      size: 4,
+      modifiedAt: 1765000000,
+      error: null,
+    });
+    window.dispatchEvent(new Event("focus"));
+  }, { photos: `${R}/Photos` });
+  await page.waitForSelector(`[data-path="${R}/Photos/focus.txt"]`, {
+    timeout: 8000,
+  });
+  const focusState = await page.evaluate(
+    (oldTransform) => ({
+      selected: window.foldgraph.state.selected,
+      transform: document.getElementById("world")?.style.transform ?? null,
+      oldTransform,
+      lists: window.__TAURI_CALLS__.lists.map((call) => call.dir),
+    }),
+    transformBefore,
+  );
+  check(
+    `${prefix}: focus rescan patches in place and keeps selection/transform`,
+    focusState.selected === workDir &&
+      focusState.transform === focusState.oldTransform,
+    { selected: focusState.selected, transform: focusState.transform },
+  );
+  const focusLists = focusState.lists.slice(focusMark);
+  check(
+    `${prefix}: focus rescan re-lists root and expanded folders`,
+    focusLists.includes(R) &&
+      focusLists.includes(workDir) &&
+      focusLists.includes(`${R}/Photos`),
+    focusLists,
+  );
+
+  // Permission failure: a TCC hint appears once, automatic rescans stop, and
+  // only Grant Access + focus retries the blocked directory.
+  await page.evaluate(({ root, workDir }) => {
+    window.__FAKE__.setPermissionHint({
+      area: "documents",
+      path: root,
+      message:
+        "FoldGraph cannot read Documents because macOS has not granted access.",
+      canOpenSettings: true,
+    });
+    window.__FAKE__.setFailure(
+      workDir,
+      `list_children: cannot read ${workDir}: Permission denied (os error 13) (check the folder permissions, or grant access in system settings)`,
+    );
+    window.__emit("fs-changed", {
+      rootId: "root-1",
+      dir: workDir,
+      removed: false,
+    });
+  }, { root: R, workDir });
+  await page.waitForSelector(".banner--permission", { timeout: 8000 });
+  const permissionBanner = await page.evaluate(() => ({
+    text: document.querySelector(".banner--permission .banner__text")?.textContent ?? "",
+    labels: [...document.querySelectorAll(".banner--permission .banner__button")].map(
+      (button) => button.textContent,
+    ),
+  }));
+  check(
+    `${prefix}: permission failure shows a Grant Access banner once`,
+    permissionBanner.labels.includes("Grant Access") &&
+      permissionBanner.labels.includes("Dismiss") &&
+      permissionBanner.text.includes("Documents"),
+    permissionBanner,
+  );
+
+  const permissionMark = await page.evaluate(
+    (dir) => window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir).length,
+    workDir,
+  );
+
+  await page.waitForTimeout(900);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(700);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(700);
+  const blockedLists = await page.evaluate(
+    (dir) => window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir).length,
+    workDir,
+  );
+  check(
+    `${prefix}: a denied directory is not retried by focus alone`,
+    blockedLists === permissionMark,
+    { blockedLists, permissionMark },
+  );
+
+  await page.click('.banner--permission .banner__button:has-text("Grant Access")');
+  await page.waitForTimeout(250);
+  const granted = await page.evaluate(() => ({
+    privacy: window.__TAURI_CALLS__.privacy,
+    text: document.querySelector(".banner--permission .banner__text")?.textContent ?? "",
+    labels: [...document.querySelectorAll(".banner--permission .banner__button")].map(
+      (button) => button.textContent,
+    ),
+  }));
+  check(
+    `${prefix}: Grant Access opens privacy settings and asks for a focus retry`,
+    granted.privacy === 1 && granted.text.includes("click back into this window"),
+    granted,
+  );
+
+  await page.waitForTimeout(900);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(
+    (count) =>
+      window.__TAURI_CALLS__.lists.filter((call) => call.dir === count.dir)
+        .length > count.before,
+    { dir: workDir, before: blockedLists },
+    { timeout: 8000 },
+  );
+  const retried = await page.evaluate(
+    (dir) => window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir).length,
+    workDir,
+  );
+  check(
+    `${prefix}: Grant Access plus focus retries the blocked directory`,
+    retried > blockedLists,
+    { retried, blockedLists },
+  );
+
+  // Root disappearance: the existing Locate/Close banner, and Close returns to
+  // the welcome state without a crash.
+  await page.evaluate((root) => {
+    window.__FAKE__.setFailure(
+      root,
+      `list_children: path does not exist: ${root}`,
+    );
+    window.dispatchEvent(new Event("focus"));
+  }, R);
+  await page.waitForFunction(
+    () =>
+      [...document.querySelectorAll("#banner .banner__button")].some(
+        (button) => button.textContent === "Locate",
+      ),
+    undefined,
+    { timeout: 8000 },
+  );
+  const missingBanner = await page.evaluate(() => ({
+    labels: [...document.querySelectorAll("#banner .banner__button")].map(
+      (button) => button.textContent,
+    ),
+    text: document.getElementById("banner")?.textContent ?? "",
+  }));
+  check(
+    `${prefix}: a missing root shows the Locate/Close banner`,
+    missingBanner.labels.includes("Locate") &&
+      missingBanner.labels.includes("Close") &&
+      missingBanner.text.includes("no longer available"),
+    missingBanner,
+  );
+  await page.click('#banner .banner__button:has-text("Close")');
+  await page.waitForFunction(
+    () => window.foldgraph.state.view === "welcome",
+    undefined,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: Close from the missing-root banner returns to welcome`,
+    await page.evaluate(
+      () =>
+        window.foldgraph.state.view === "welcome" &&
+        document.getElementById("welcome")?.hidden === false,
+    ),
+  );
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 
