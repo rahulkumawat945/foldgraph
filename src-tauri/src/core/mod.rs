@@ -6,6 +6,7 @@
 //! lands with M2/M3.
 
 pub mod icons;
+pub mod inspect;
 pub mod path_safety;
 pub mod roots;
 pub mod scan;

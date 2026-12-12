@@ -118,6 +118,50 @@ fn corrupt_recents_do_not_break_launch() {
 }
 
 #[test]
+fn current_root_is_the_reattached_last_root() {
+    let tree = TestDir::new("current-root");
+    let data = TestDir::new("current-root-appdata");
+    let state = AppState::new(data.path());
+    assert!(state.current_root().is_none(), "fresh profile has no root");
+
+    let info = state.open_root(tree.path()).expect("open");
+    let current = state.current_root().expect("current root");
+    assert_eq!(current.root_id, info.root_id);
+    assert_eq!(current.path, info.path);
+    drop(state);
+
+    let relaunched = AppState::new(data.path());
+    let current = relaunched.current_root().expect("reattached last root");
+    assert_eq!(current.root_id, info.root_id);
+    assert_eq!(current.path, info.path);
+    assert_eq!(
+        current.name,
+        tree.path()
+            .file_name()
+            .expect("fixture name")
+            .to_string_lossy()
+    );
+    relaunched
+        .list_children(&current.root_id, "")
+        .expect("reattached root is usable");
+}
+
+#[test]
+fn closing_the_last_root_clears_current_root() {
+    let tree = TestDir::new("current-close");
+    let data = TestDir::new("current-close-appdata");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open");
+    state.close_root(&info.root_id).expect("close");
+    assert!(state.current_root().is_none());
+    drop(state);
+
+    let relaunched = AppState::new(data.path());
+    assert!(relaunched.current_root().is_none());
+    assert!(relaunched.list_children(&info.root_id, "").is_err());
+}
+
+#[test]
 fn unknown_root_ids_produce_readable_errors() {
     let data = TestDir::new("unknown-appdata");
     let state = AppState::new(data.path());

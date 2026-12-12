@@ -142,7 +142,7 @@ pub fn list_children(root: &RootDir, dir: &Path, limit: usize) -> Result<DirList
 
     let mut nodes = Vec::with_capacity(take);
     for entry in entries.iter().take(take) {
-        nodes.push(build_node(&resolved, entry));
+        nodes.push(build_node(&resolved, entry, true));
     }
 
     Ok(DirListing {
@@ -232,7 +232,7 @@ fn collect_snapshot(
             break;
         }
 
-        let mut node = build_node(dir, &entry);
+        let mut node = build_node(dir, &entry, false);
         if node.is_symlink {
             continue;
         }
@@ -242,7 +242,13 @@ fn collect_snapshot(
         if node.kind == NodeKind::Folder && !node.is_package && remaining_levels > 1 {
             let child_path = dir.join(&entry.name);
             match collect_snapshot(&child_path, remaining_levels - 1, state) {
-                Ok(collected) => children = collected,
+                Ok(collected) => {
+                    // The children were already read; derive the count instead
+                    // of listing the directory a second time.
+                    node.has_children = Some(!collected.is_empty());
+                    node.child_count = Some(u32_len(collected.len()));
+                    children = collected;
+                }
                 Err(error) => {
                     node.error = Some(error.to_string());
                 }
@@ -294,7 +300,7 @@ fn read_entries(dir: &Path) -> Result<Vec<EntryItem>, ScanError> {
     Ok(entries)
 }
 
-fn build_node(parent: &Path, item: &EntryItem) -> NodeDto {
+fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> NodeDto {
     let path = parent.join(&item.name);
     let path_text = display_path(&path);
     let name = item.name.to_string_lossy().into_owned();
@@ -349,13 +355,15 @@ fn build_node(parent: &Path, item: &EntryItem) -> NodeDto {
 
     if file_type.is_dir() && !is_package_name(&item.name) {
         node.kind = NodeKind::Folder;
-        match count_children(&path) {
-            Ok(count) => {
-                node.has_children = Some(count > 0);
-                node.child_count = Some(count);
-            }
-            Err(error) => {
-                node.error = Some(format!("cannot list {}: {error}", path.display()));
+        if count_folder_children {
+            match count_children(&path) {
+                Ok(count) => {
+                    node.has_children = Some(count > 0);
+                    node.child_count = Some(count);
+                }
+                Err(error) => {
+                    node.error = Some(format!("cannot list {}: {error}", path.display()));
+                }
             }
         }
     } else {

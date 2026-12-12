@@ -99,3 +99,61 @@ fn missing_paths_are_reported_cleanly() {
     assert!(matches!(error, PathSafetyError::NotFound(_)));
     assert!(error.to_string().contains("does not exist"));
 }
+
+#[test]
+fn resolve_leaf_is_contained_and_keeps_the_final_component() {
+    let tree = TestDir::new("leaf-contained");
+    tree.dir("nested");
+    tree.file("nested/file.txt", b"inside");
+    let outside = TestDir::new("leaf-contained-outside");
+    outside.file("secret.txt", b"secret");
+    let root = RootDir::new(tree.path()).expect("root");
+
+    assert_eq!(
+        root.resolve_leaf(Path::new("nested/file.txt"))
+            .expect("leaf file"),
+        tree.path().join("nested/file.txt")
+    );
+    assert_eq!(
+        root.resolve_leaf(Path::new("")).expect("root leaf"),
+        fs::canonicalize(tree.path()).expect("canonical root")
+    );
+    assert!(matches!(
+        root.resolve_leaf(Path::new("../leaf-contained-outside/secret.txt")),
+        Err(PathSafetyError::OutsideRoot { .. })
+    ));
+    assert!(matches!(
+        root.resolve_leaf(Path::new("nested/missing.txt")),
+        Err(PathSafetyError::NotFound(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_leaf_describes_links_without_following_them() {
+    let tree = TestDir::new("leaf-links");
+    let outside = TestDir::new("leaf-links-outside");
+    outside.file("secret.txt", b"secret");
+    tree.symlink(&outside.path().join("secret.txt"), "outside-link");
+    tree.dir("inside");
+    tree.symlink(&tree.path().join("inside"), "inside-link");
+    let root = RootDir::new(tree.path()).expect("root");
+
+    assert_eq!(
+        root.resolve_leaf(Path::new("outside-link"))
+            .expect("outside link leaf"),
+        tree.path().join("outside-link")
+    );
+    assert!(
+        matches!(
+            root.resolve_existing(Path::new("outside-link")),
+            Err(PathSafetyError::OutsideRoot { .. })
+        ),
+        "following the link must be rejected"
+    );
+    assert_eq!(
+        root.resolve_leaf(Path::new("inside-link"))
+            .expect("inside link leaf"),
+        tree.path().join("inside-link")
+    );
+}
