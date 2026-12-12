@@ -44,8 +44,15 @@ export const state = {
   folded: new Set(),
   /** @type {Set<string>} */
   loading: new Set(),
+  /** Primary selection: the row the inspector and breadcrumb follow. */
   /** @type {string | null} */
   selected: null,
+  /** @type {Set<string>} */
+  selection: new Set(),
+  /** Ancestor used for Shift-click ranges. @type {string | null} */
+  selectionAnchor: null,
+  /** One inline editor at a time: rename or new folder. @type {{ kind: "rename" | "new", path?: string, dir: string, value?: string } | null} */
+  editing: null,
   /** @type {{ permissions: string, symlinkTarget: string | null, size: number | null, modifiedAt: number | null } | null} */
   details: null,
   detailsError: null,
@@ -89,6 +96,9 @@ export function setRoot(root) {
   state.folded = new Set();
   state.loading = new Set();
   state.selected = null;
+  state.selection = new Set();
+  state.selectionAnchor = null;
+  state.editing = null;
   state.details = null;
   state.detailsError = null;
   state.detailsLoading = false;
@@ -107,6 +117,9 @@ export function clearRoot() {
   state.folded = new Set();
   state.loading = new Set();
   state.selected = null;
+  state.selection = new Set();
+  state.selectionAnchor = null;
+  state.editing = null;
   state.details = null;
   state.detailsError = null;
   state.detailsLoading = false;
@@ -241,9 +254,124 @@ export function passesFilters(node) {
 /** @param {string} path */
 export function select(path) {
   state.selected = path;
+  state.selection = path ? new Set([path]) : new Set();
+  state.selectionAnchor = path;
+  resetDetails();
+}
+
+function resetDetails() {
   state.details = null;
   state.detailsError = null;
-  state.detailsLoading = Boolean(path);
+  state.detailsLoading = Boolean(state.selected);
+}
+
+/** True when `path` belongs to the current multi-selection. */
+export function isSelected(path) {
+  return state.selection.has(path);
+}
+
+/** Replace the selection with one row. */
+export function selectOnly(path) {
+  state.selection = path ? new Set([path]) : new Set();
+  state.selected = path ?? null;
+  state.selectionAnchor = path ?? null;
+  resetDetails();
+}
+
+/** Cmd/Ctrl-click: add or remove one row without disturbing the rest. */
+export function toggleSelected(path) {
+  if (state.selection.has(path)) {
+    state.selection.delete(path);
+    if (state.selected === path) {
+      state.selected = [...state.selection].pop() ?? null;
+    }
+  } else {
+    state.selection.add(path);
+    state.selected = path;
+  }
+  state.selectionAnchor = path;
+  resetDetails();
+}
+
+/**
+ * Shift-click: select every visible sibling between the anchor and `path`.
+ * Falls back to a single selection when the anchor is not a sibling.
+ */
+export function selectRange(dir, anchor, path) {
+  const siblings = childrenOf(dir);
+  const from = siblings.findIndex((node) => node.path === anchor);
+  const to = siblings.findIndex((node) => node.path === path);
+  if (from === -1 || to === -1) {
+    selectOnly(path);
+    return;
+  }
+  const start = Math.min(from, to);
+  const end = Math.max(from, to);
+  state.selection = new Set(siblings.slice(start, end + 1).map((node) => node.path));
+  state.selected = path;
+  state.selectionAnchor = anchor;
+  resetDetails();
+}
+
+/** Replace the selection with a known set of paths. */
+export function setSelection(paths, primary = null) {
+  state.selection = new Set(paths ?? []);
+  state.selected =
+    primary && state.selection.has(primary)
+      ? primary
+      : ([...state.selection][0] ?? null);
+  state.selectionAnchor = state.selected;
+  resetDetails();
+}
+
+/** Clear every selected row. */
+export function clearSelection() {
+  state.selection = new Set();
+  state.selected = null;
+  state.selectionAnchor = null;
+  resetDetails();
+}
+
+/**
+ * The selected paths a batch should act on: existing rows only, with a
+ * selected folder's descendants removed so a folder and its child never move
+ * twice in one plan.
+ */
+export function selectedPaths() {
+  const paths = [...state.selection].filter(
+    (path) => state.nodes.has(path) || path === state.root?.path,
+  );
+  return paths.filter(
+    (path) =>
+      !paths.some(
+        (other) => other !== path && isDescendant(path, other),
+      ),
+  );
+}
+
+/** Drop selections that no longer exist, and nested duplicates. */
+export function pruneSelection() {
+  const pruned = new Set(selectedPaths());
+  for (const path of [...state.selection]) {
+    if (!pruned.has(path)) state.selection.delete(path);
+  }
+  if (state.selected && !state.selection.has(state.selected)) {
+    state.selected = [...state.selection].pop() ?? null;
+  }
+  if (state.selectionAnchor && !state.nodes.has(state.selectionAnchor)) {
+    state.selectionAnchor = state.selected;
+  }
+}
+
+/** Remove paths that a batch sent to Trash from every view-state set. */
+export function forgetPaths(paths) {
+  for (const path of paths ?? []) {
+    state.selection.delete(path);
+    state.expanded.delete(path);
+    state.folded.delete(path);
+    if (state.selected === path) state.selected = null;
+    if (state.selectionAnchor === path) state.selectionAnchor = null;
+  }
 }
 
 /** @param {any | null} details */
@@ -302,6 +430,77 @@ export function ancestorsOf(path) {
     current = parentOf(current);
   }
   return chain.reverse();
+}
+
+/** True when `path` is strictly inside the folder `ancestor`. */
+export function isDescendant(path, ancestor) {
+  if (!path || !ancestor || path === ancestor) return false;
+  const separator =
+    ancestor.includes("\\") && !ancestor.includes("/") ? "\\" : "/";
+  const prefix = ancestor.endsWith(separator) ? ancestor : `${ancestor}${separator}`;
+  return path.startsWith(prefix);
+}
+
+/** Start an inline rename or new-folder editor. */
+export function beginEditing(editing) {
+  state.editing = editing;
+}
+
+/** Close the inline editor without touching the filesystem. */
+export function endEditing() {
+  state.editing = null;
+}
+
+/** Folders used by Move To…: the root plus every loaded folder. */
+export function knownFolders() {
+  if (!state.root) return [];
+  const folders = [
+    { path: state.root.path, name: state.root.name, depth: 0 },
+  ];
+  for (const [path, node] of state.nodes) {
+    if (path === state.root.path || node.kind !== "folder") continue;
+    folders.push({ path, name: node.name, depth: ancestorsOf(path).length - 1 });
+  }
+  folders.sort(
+    (left, right) =>
+      left.depth - right.depth || left.name.localeCompare(right.name),
+  );
+  return folders;
+}
+
+/**
+ * Forget everything read from disk after a batch, remapping the view state
+ * through completed moves. Callers re-list the root and expanded folders.
+ * @param {{ from: string, to: string }[]} moves
+ */
+export function reloadAfter(moves = []) {
+  if (!state.root) return;
+  const remap = (path) => {
+    let next = path;
+    for (const move of moves) {
+      if (!move?.from || !move?.to || move.from === move.to) continue;
+      if (next === move.from) next = move.to;
+      else if (isDescendant(next, move.from)) {
+        next = `${move.to}${next.slice(move.from.length)}`;
+      }
+    }
+    return next;
+  };
+  const remapSet = (set) => new Set([...set].map(remap));
+
+  state.expanded = remapSet(state.expanded);
+  state.folded = remapSet(state.folded);
+  state.selection = remapSet(state.selection);
+  state.selected = state.selected ? remap(state.selected) : null;
+  state.selectionAnchor = state.selectionAnchor
+    ? remap(state.selectionAnchor)
+    : null;
+  state.nodes = new Map();
+  state.nodes.set(state.root.path, rootNode());
+  state.listings = new Map();
+  state.loading = new Set();
+  state.editing = null;
+  resetDetails();
 }
 
 /**

@@ -18,3 +18,8 @@ opener = { version = "0.9", features = ["reveal"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 trash = "5"
+
+# Reads the live Option state for Finder drags. Already in the dependency tree
+# through wry/tauri; the explicit dependency only enables the NSEvent binding.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }

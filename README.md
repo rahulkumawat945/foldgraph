@@ -33,7 +33,33 @@ branch-group graph:
   root-disappeared states are rendered instead of crashing.
 - Reopening the app restores the last root; closing a root keeps it closed on the next launch.
 
-Everything reads through the Tauri commands listed below. The renderer has no filesystem API.
+**M2 direct manipulation — delivered (T5).** On top of the read-only graph:
+
+- Multi-select with Cmd/Ctrl-click and Shift-click ranges across directories; pointer-drag a row
+  or group header onto a folder row, group header, breadcrumb, or sidebar root. 2 px dashed
+  accent ring + slight scale; drag ghost shows one name or “N items”.
+- Option/Alt copies. Same-directory drops are no-ops, file rows are never drop targets, and a
+  folder cannot be dropped into itself or a descendant (blocked before planning).
+- Spring-load: hovering a collapsed folder for 600 ms during a drag opens and loads it.
+- External drop-in from Finder: the window records the OS batch in Rust and the renderer may only
+  reference it by `dropId` + indices. Same-volume moves, cross-volume copies, Option forces copy.
+  The window bridge converts native drag coordinates to CSS pixels once (AppKit points on macOS,
+  physical pixels on Windows) and reports the live Option/Alt state, so a Retina window and a
+  Finder Option-drag behave like internal drags.
+- Inline rename on Return/F2/context menu (select-all, Escape reverts, case-only renames through
+  the engine's temporary name) and inline New Folder (`Cmd/Ctrl+Shift+N`).
+- Move to Trash through the `trash` crate, with confirmation for folders and multi-selections,
+  and a toast with Reveal; trash is intentionally not undoable.
+- Conflict sheet: Keep Both (default), Replace (second destructive confirmation), Skip, Cancel,
+  Apply to all. Keep Both asks Rust for the first free name and keeps names unique per batch.
+- Per-item progress with “Stop after current item” and a batch summary.
+- Undo/redo for move, copy, rename, and new folder: toolbar segmented pill, `Cmd/Ctrl+Z`,
+  `Cmd/Ctrl+Shift+Z`, `Ctrl+Y`, and the toast action. One undo entry per applied batch.
+- DOM context menu (right-click / Shift+F10): Open, Reveal, Rename, New Folder, Copy, Move To…,
+  Move to Trash, Copy Path, Get Info.
+
+Everything reads and mutates through the Tauri commands listed below. The renderer has no
+filesystem API.
 
 ## Stack
 
@@ -93,10 +119,26 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `reveal(rootId, path)` *(async)* | Reveal the link itself in Finder/Explorer |
 | `open_path(rootId, path)` *(async)* | Open a resolved in-root target |
 | `snapshot(rootId, depth)` *(async)* | Depth-capped snapshot; child counts derive from collected children |
+| `plan_ops(rootId, ops)` | Validate operations, detect conflicts, store a 5-minute plan |
+| `plan_import(rootId, dropId, destinationDir, mode, items)` | Plan a move/copy from a recorded OS drop batch |
+| `next_available_name(rootId, dir, name)` *(async)* | First free `name 2.ext` / `name 2` for Keep Both |
+| `apply_plan(rootId, planId, approval)` *(async)* | Revalidate and execute; emits `op-progress` per step |
+| `undo(rootId, token)` *(async)* | Reverse a completed batch, newest first |
+| `stop_plan(planId)` | Ask a running apply to stop after the current item |
+| `reveal_trash()` *(async)* | Reveal the platform Trash folder for the toast |
+| `journal_tail(limit)` | Newest-first JSONL journal entries |
+
+`plan_ops`/`plan_import` accept only paths (or recorded drop indices) inside the open root and
+store the normalized plan in Rust. `apply_plan` revalidates every step, the affected directory
+fingerprints, and the plan's five-minute expiry before the first mutation; a stale plan is
+rejected and the caller must re-plan. Cross-volume moves copy, verify, then trash the source.
+Trash steps are never undoable; destructive Replace sends the old item to Trash first.
 
 Path rules: `resolve_leaf` canonicalizes the parent, keeps the last component un-followed, and
 proves containment for inspector/reveal. `open_path` uses `resolve_existing`, which follows links
-and rejects targets outside the root.
+and rejects targets outside the root. External drop sources are validated by canonical parent +
+un-followed leaf (they are outside the root) and are only ever accepted through `dropId` indices
+the window recorded from the OS.
 
 Snapshots read each directory once: a folder's `childCount` is derived from the children already
 collected, and a folder at the snapshot depth limit reports an unknown count (`null`) instead of
@@ -109,11 +151,13 @@ src/                      static renderer, served as-is by Tauri
   index.html              toolbar, floating sidebar, canvas, inspector, welcome shell
   style.css               light/dark tokens, layout, groups, rows, inspector, states
   app.js                  boot, explicit render loop, events, command wiring
-  store.js                state, listing/tree selectors, filters, search derivation
-  graph.js                pure layout + DOM groups + edges + pan/zoom/fit/overview
-  ui.js                   welcome, sidebar, breadcrumb, inspector, theme, toast, banner
+  store.js                state, multi-selection, listing/tree selectors, filters, search
+  graph.js                pure layout + DOM groups + edges + pan/zoom/fit/overview + inline editors
+  drag.js                 pointer drag, drop targets, ghost, spring-load, external drop hookup
+  ops.js                  plan/conflict/apply/progress flow, undo/redo stacks, refresh
+  ui.js                   welcome, sidebar, breadcrumb, inspector, sheets, context menu, toast
   icons.js                inline SVG chrome icons and image fallbacks
-  format.js               bytes, dates, kinds, breadcrumbs, friendly errors
+  format.js               bytes, dates, kinds, breadcrumbs, paths, friendly errors
   favicon.svg             app mark used by the webview
   theme-boot.js           pre-paint light/dark/system seed from localStorage
 src-tauri/
@@ -123,15 +167,20 @@ src-tauri/
   capabilities/           least-privilege window capability
   icons/                  generated app icons
   src/
-    main.rs               builder, managed state, command registration
+    main.rs               builder, managed state, command registration, window drag-drop
     state.rs              testable service layer behind the commands
     commands.rs           the Tauri command surface
     core/
       scan.rs             one-level listing + snapshot
       roots.rs            root registry, recents, last-root reattach
-      path_safety.rs      root containment, resolve_leaf
+      path_safety.rs      root containment, resolve_leaf, recorded external leaves
       inspect.rs          permissions, symlink target, size, modified time
       icons.rs            real OS icons + PNG cache
+      plan.rs             operation model, validation, conflicts, import planning
+      apply.rs            revalidate, execute, progress, undo tokens, cross-volume transfers
+      undo.rs             reverse completed steps newest-first
+      names.rs            platform name validation and case-only rename support
+      journal.rs          JSONL append + rotation
 docs/                     product brief, decision records, design mocks
 ```
 
@@ -148,6 +197,52 @@ Use a temporary folder with nested folders, a few files, `.hidden/`, `Sample.app
 5. Toggle files and hidden; select a file and check permissions, size, modified, and Copy Path.
 6. Reveal and Open a file; with a locked folder, confirm the lock badge and permission note.
 7. Cycle light → dark → system and restart; quit and reopen to confirm the last root returns.
+
+### M2 direct manipulation QA
+
+Create a fixture under `$TMPDIR/foldgraph-t5` with nested folders, duplicate basenames, a
+case-only rename target, and a file outside the root for the Finder drop.
+
+1. Cmd/Ctrl-click several rows across groups, Shift-click a range, and confirm every selected row
+   is tinted, the inspector follows the primary, and drag shows “N items”.
+2. Drag the selection onto a folder row, a group header, a breadcrumb segment, and the sidebar
+   root; confirm the dashed ring and that one Undo restores all moved items.
+3. Hold Option and drop to copy; drop onto the source folder and confirm nothing changes.
+4. Drag a folder onto its own descendant and confirm the toast blocks it before any plan.
+5. Hover a collapsed folder during a drag for 600 ms and confirm it opens as a target.
+6. Rename on Return, select-all on open, Escape reverts; rename `case.txt` to `CASE.TXT`; rename to
+   an existing/invalid name and confirm the editor stays open with the warning.
+7. `Cmd/Ctrl+Shift+N` and the context menu create a folder in the selected folder and at the root.
+8. Trash a file, a folder, and a multi-selection; confirm only the folder/multi cases ask first,
+   the toast offers Reveal, and Undo does not resurrect trashed items.
+9. Trigger an Exists conflict, leave Keep Both (default), then try Replace and confirm the second
+   destructive sheet. Check Skip, Cancel, and Apply to all.
+10. A 50-file range move reports per-item progress; press Stop after current item mid-batch and
+    confirm the remainder is skipped and the summary counts completed/failed.
+11. Undo/redo from the toolbar, `Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`, `Ctrl+Y`, and the toast action;
+    confirm one entry per batch and that a failed undo stays available to retry.
+12. Right-click a row and exercise all nine items; Shift+F10 opens the same menu for the focused
+    row; Escape and outside-click close it.
+13. Drag a file from Finder into the window: same volume moves, Option copies, cross-volume copies,
+    and dropping the same batch twice is ignored; drop on a file row is rejected. Drop coordinates
+    must land under the pointer on a Retina display (DPR 2), and Option must be read while Finder
+    still owns the keyboard.
+
+### Renderer acceptance harness (dev only)
+
+The M2 renderer flows can be replayed in Chromium without a build. The script serves the real
+`src/` modules and stubs the Tauri command bus with plan/apply/undo semantics; Playwright is the
+only peer dependency and is not installed by this repository:
+
+```bash
+PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
+```
+
+It runs every check at `deviceScaleFactor` 1 and 2. The DPR-2 pass is the regression guard for the
+Finder drop coordinates: external payloads are CSS pixels, so a renderer that divided by
+`devicePixelRatio` would miss the target. It also feeds the native `copy` flag, checks the
+no-sheet warning toast, the five-item one-plan/one-undo path, the descendant rejection, and the
+Keep Both default.
 
 ## Security baseline
 

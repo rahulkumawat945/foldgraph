@@ -66,6 +66,7 @@ fn reports_existing_and_case_only_conflicts() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -118,6 +119,7 @@ fn rejects_folder_into_itself_and_root_mutations() {
         vec![Operation::Move {
             source: alpha.clone(),
             destination_dir: inside.clone(),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -131,6 +133,7 @@ fn rejects_folder_into_itself_and_root_mutations() {
         vec![Operation::Copy {
             source: alpha,
             destination_dir: inside,
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -212,6 +215,7 @@ fn rejects_paths_outside_the_root() {
         vec![Operation::Move {
             source: text(&tree.path().join("inside.txt")),
             destination_dir: text(outside.path()),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -247,6 +251,7 @@ fn symlink_leaf_moves_as_a_link_but_symlink_directories_cannot_escape() {
         vec![Operation::Move {
             source: text(&tree.path().join("secret-link")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -291,6 +296,7 @@ fn detects_cross_volume_moves_with_the_injected_probe() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         NOW,
         &cross_volume as &dyn VolumeProbe,
@@ -347,10 +353,12 @@ fn dedupes_operations_and_marks_destination_collisions() {
             Operation::Move {
                 source: text(&tree.path().join("one/x.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
             Operation::Move {
                 source: text(&tree.path().join("two/x.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
         ],
         NOW,
@@ -444,6 +452,7 @@ fn plans_expire_and_tree_changes_are_stale() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,
@@ -491,6 +500,7 @@ fn serializes_the_camel_case_wire_contract() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         NOW,
         &same_volume as &dyn VolumeProbe,

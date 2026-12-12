@@ -31,6 +31,7 @@ fn plan_shows_conflicts_and_apply_is_rejected_without_mutation() {
             vec![Operation::Move {
                 source: text(&tree.path().join("report.txt")),
                 destination_dir: text(&tree.path().join("archive")),
+                destination_name: None,
             }],
         )
         .expect("plan");
@@ -74,6 +75,7 @@ fn applies_and_undoes_a_fifty_item_batch_through_app_state() {
         .map(|index| Operation::Move {
             source: text(&tree.path().join(format!("batch/file-{index:02}.txt"))),
             destination_dir: text(&tree.path().join("dest")),
+            destination_name: None,
         })
         .collect();
 
@@ -140,6 +142,48 @@ fn applies_and_undoes_a_fifty_item_batch_through_app_state() {
     assert!(
         error.contains("unknown or already used"),
         "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn stop_before_apply_skips_every_step_through_app_state() {
+    let tree = TestDir::new("flow-stop");
+    tree.dir("batch");
+    tree.dir("dest");
+    for index in 0..5 {
+        tree.file(&format!("batch/stop-{index}.txt"), b"x");
+    }
+
+    let data = TestDir::new("flow-stop-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+    let ops: Vec<Operation> = (0..5)
+        .map(|index| Operation::Move {
+            source: text(&tree.path().join(format!("batch/stop-{index}.txt"))),
+            destination_dir: text(&tree.path().join("dest")),
+            destination_name: None,
+        })
+        .collect();
+    let plan = state.plan_ops(&info.root_id, ops).expect("plan the batch");
+
+    state.stop_plan(&plan.plan_id);
+    let mut statuses = Vec::new();
+    let result = state
+        .apply_plan(&info.root_id, &plan.plan_id, "user", "user", |progress| {
+            statuses.push(progress.status);
+        })
+        .expect("apply");
+
+    assert_eq!(result.completed, 0);
+    assert_eq!(result.failed, 0);
+    assert!(result.undo_token.is_none());
+    assert_eq!(statuses, vec!["skipped"; 5]);
+    assert_eq!(
+        fs::read_dir(tree.path().join("batch"))
+            .expect("batch")
+            .count(),
+        5,
+        "nothing moved after a stop request"
     );
 }
 

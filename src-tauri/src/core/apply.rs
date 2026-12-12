@@ -290,7 +290,11 @@ fn preflight(root: &RootDir, plan: &StoredPlan, now: i64) -> Result<(), ApplyErr
         }
 
         if !step.source.as_os_str().is_empty() {
-            let resolved = root.resolve_mutation_leaf(&step.source)?;
+            let resolved = if step.external {
+                super::path_safety::resolve_external_leaf(&step.source)?
+            } else {
+                root.resolve_mutation_leaf(&step.source)?
+            };
             if resolved != step.source {
                 return Err(ApplyError::Stale(
                     "a source path now resolves elsewhere".to_owned(),
@@ -402,6 +406,7 @@ fn undo_step_for(step: &PlanStep) -> Option<UndoStep> {
         destination: step.destination.clone(),
         strategy: step.strategy,
         identity: capture_identity(identity_path),
+        external: step.external,
     })
 }
 

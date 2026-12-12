@@ -33,6 +33,30 @@
             <span>Open Folder</span>
           </button>
 
+          <div class="segmented segmented--history" role="group" aria-label="Undo and redo">
+            <button
+              type="button"
+              id="btn-undo"
+              class="pill pill--icon segmented__button"
+              aria-label="Undo"
+              title="Undo (⌘Z)"
+              disabled
+              data-icon="undo"
+              data-icon-size="15"
+            ></button>
+            <span class="segmented__divider" aria-hidden="true"></span>
+            <button
+              type="button"
+              id="btn-redo"
+              class="pill pill--icon segmented__button"
+              aria-label="Redo"
+              title="Redo (⇧⌘Z)"
+              disabled
+              data-icon="redo"
+              data-icon-size="15"
+            ></button>
+          </div>
+
           <div class="segmented" role="group" aria-label="Visibility filters">
             <button
               type="button"
@@ -195,6 +219,55 @@
         <span class="toast__text" id="toast-text"></span>
         <button type="button" class="toast__action" id="toast-action" hidden></button>
       </div>
+    </div>
+
+    <div class="drag-ghost" id="drag-ghost" aria-hidden="true" hidden>
+      <img class="drag-ghost__icon" id="drag-ghost-icon" alt="" width="16" height="16" />
+      <span class="drag-ghost__label" id="drag-ghost-label"></span>
+      <span class="drag-ghost__mode" id="drag-ghost-mode" hidden>Copy</span>
+    </div>
+
+    <div class="context-menu" id="context-menu" role="menu" hidden></div>
+
+    <div class="sheet-layer" id="sheet-layer" hidden>
+      <section
+        class="sheet"
+        id="sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sheet-title"
+      >
+        <header class="sheet__header">
+          <h2 class="sheet__title" id="sheet-title"></h2>
+          <button
+            type="button"
+            id="sheet-close"
+            class="pill pill--icon pill--small"
+            aria-label="Close"
+            title="Close"
+            data-icon="close"
+            data-icon-size="15"
+          ></button>
+        </header>
+        <div class="sheet__body" id="sheet-body"></div>
+        <footer class="sheet__footer" id="sheet-footer"></footer>
+      </section>
+    </div>
+
+    <div class="sheet-layer" id="progress-layer" hidden>
+      <section
+        class="sheet sheet--progress"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="progress-title"
+      >
+        <header class="sheet__header">
+          <h2 class="sheet__title" id="progress-title">Applying…</h2>
+          <span class="sheet__meta" id="progress-count"></span>
+        </header>
+        <div class="progress-list" id="progress-list"></div>
+        <footer class="sheet__footer" id="progress-footer"></footer>
+      </section>
     </div>
 
     <script type="module" src="app.js"></script>

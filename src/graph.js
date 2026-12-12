@@ -42,12 +42,13 @@ const ICON_CONCURRENCY = 8;
 /**
  * Measure and place the whole visible tree.
  * @param {GroupModel | null} tree
+ * @param {{ kind: "rename" | "new", dir: string, path?: string } | null} [editing]
  */
-export function computeLayout(tree) {
+export function computeLayout(tree, editing = null) {
   if (!tree) {
     return { width: 0, height: 0, groups: [], rows: [], edges: [] };
   }
-  const measured = measure(tree);
+  const measured = measure(tree, editing);
   const groups = [];
   const rows = [];
   const edges = [];
@@ -62,10 +63,11 @@ export function computeLayout(tree) {
   return { width, height, groups, rows, edges };
 }
 
-function measure(group) {
+function measure(group, editing) {
   const rows = group.rows.length;
   const note = noteFor(group);
-  const slots = rows + (note ? 1 : 0);
+  const editorSlot = editing?.kind === "new" && editing.dir === group.path;
+  const slots = rows + (note ? 1 : 0) + (editorSlot ? 1 : 0);
   const ownHeight = group.folded
     ? HEADER_HEIGHT
     : HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
@@ -75,7 +77,7 @@ function measure(group) {
   if (!group.folded) {
     let previousBottom = 0;
     for (const child of group.children) {
-      const childMeasure = measure(child);
+      const childMeasure = measure(child, editing);
       const rowIndex = group.rows.findIndex((row) => row.node.path === child.path);
       const anchor = HEADER_HEIGHT + GROUP_PADDING + Math.max(rowIndex, 0) * ROW_HEIGHT;
       const top =
@@ -163,11 +165,17 @@ export function noteFor(group) {
  * @param {HTMLElement} options.groupsLayer
  * @param {(command: string, args?: object) => Promise<any>} options.invoke
  * @param {() => string | null} options.getRootId
- * @param {(path: string) => void} options.onSelect
+ * @param {(path: string, event?: MouseEvent | KeyboardEvent) => void} options.onSelect
  * @param {(path: string, expanded: boolean) => void} options.onToggleExpand
  * @param {(path: string) => void} options.onToggleFold
  * @param {(dir: string) => void} options.onRetry
  * @param {() => void} options.onBackgroundClick
+ * @param {(path: string) => void} [options.onRenameRequested]
+ * @param {(path: string, value: string) => void} [options.onRenameCommit]
+ * @param {() => void} [options.onRenameCancel]
+ * @param {(dir: string, value: string) => void} [options.onNewFolderCommit]
+ * @param {() => void} [options.onNewFolderCancel]
+ * @param {(path: string, event: MouseEvent) => void} [options.onContextMenu]
  * @param {(percent: number) => void} [options.onZoomChange]
  */
 export function createGraphView(options) {
@@ -183,6 +191,12 @@ export function createGraphView(options) {
     onToggleFold,
     onRetry,
     onBackgroundClick,
+    onRenameRequested,
+    onRenameCommit,
+    onRenameCancel,
+    onNewFolderCommit,
+    onNewFolderCancel,
+    onContextMenu,
     onZoomChange,
   } = options;
 
@@ -200,7 +214,9 @@ export function createGraphView(options) {
   /** @type {{ path: SVGPathElement, dot: SVGCircleElement, childPath: string }[]} */
   let edgeElements = [];
   let selectedPath = null;
+  let selectedPaths = new Set();
   let selectedAncestors = new Set();
+  let editing = null;
   let matchPaths = new Set();
   let searchQuery = "";
 
@@ -372,9 +388,22 @@ export function createGraphView(options) {
   }
 
   function render(tree, renderOptions = {}) {
-    layout = computeLayout(tree);
-    selectedPath = renderOptions.selected ?? selectedPath;
+    layout = computeLayout(tree, renderOptions.editing ?? null);
+    // A structural rerender replaces any inline editor; mark the old input so
+    // its blur handler does not turn the rebuild into an accidental commit.
+    for (const input of groupsLayer.querySelectorAll(".inline-editor")) {
+      input.dataset.detached = "true";
+    }
+    selectedPaths =
+      renderOptions.selection instanceof Set
+        ? new Set(renderOptions.selection)
+        : new Set(renderOptions.selection ?? []);
+    selectedPath =
+      renderOptions.primary !== undefined
+        ? renderOptions.primary
+        : selectedPath;
     selectedAncestors = renderOptions.selectedAncestors ?? selectedAncestors;
+    editing = renderOptions.editing ?? null;
     matchPaths = renderOptions.matches ?? matchPaths;
     searchQuery = renderOptions.query ?? searchQuery;
 
@@ -418,7 +447,7 @@ export function createGraphView(options) {
     }
     edgeLayer.replaceChildren(edgeFragment);
 
-    applySelection(selectedPath, selectedAncestors);
+    applySelection(selectedPaths, selectedPath, selectedAncestors);
     applySearch(searchQuery, matchPaths);
     applyTransform();
   }
@@ -428,6 +457,7 @@ export function createGraphView(options) {
     section.className = "dir-group";
     if (group.folded) section.classList.add("is-folded");
     section.dataset.path = group.path;
+    section.dataset.dropPath = group.path;
     section.style.left = `${group.x}px`;
     section.style.top = `${group.y}px`;
     section.style.width = `${COLUMN_WIDTH}px`;
@@ -447,11 +477,24 @@ export function createGraphView(options) {
     icon.width = 14;
     icon.height = 14;
     requestIcon(group.path, icon, true);
-    const name = document.createElement("span");
-    name.className = "dir-group__name";
-    name.textContent = group.node.name;
-    name.title = group.path;
-    title.append(icon, name);
+    if (editing?.kind === "rename" && editing.path === group.path) {
+      title.append(
+        icon,
+        buildEditor({
+          kind: "rename",
+          value: editing.value ?? group.node.name,
+          error: editing.error,
+          onCommit: (value) => onRenameCommit?.(group.path, value),
+          onCancel: () => onRenameCancel?.(),
+        }),
+      );
+    } else {
+      const name = document.createElement("span");
+      name.className = "dir-group__name";
+      name.textContent = group.node.name;
+      name.title = group.path;
+      title.append(icon, name);
+    }
 
     const meta = document.createElement("div");
     meta.className = "dir-group__meta";
@@ -475,14 +518,27 @@ export function createGraphView(options) {
     header.append(title, meta);
 
     header.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      onSelect(group.path);
+      if (event.target.closest("button, input")) return;
+      onSelect(group.path, event);
     });
     header.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        onSelect(group.path);
+        onSelect(group.path, event);
+      } else if (event.key === "F2") {
+        event.preventDefault();
+        onRenameRequested?.(group.path);
       }
+    });
+    header.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onContextMenu?.(group.path, event);
+    });
+    section.addEventListener("contextmenu", (event) => {
+      if (event.target.closest(".file-row")) return;
+      event.preventDefault();
+      onContextMenu?.(group.path, event);
     });
 
     section.appendChild(header);
@@ -490,12 +546,87 @@ export function createGraphView(options) {
     const body = document.createElement("div");
     body.className = "dir-group__body";
     for (const row of group.rows) body.appendChild(buildRowElement(row, group));
+    if (editing?.kind === "new" && editing.dir === group.path) {
+      body.appendChild(buildNewFolderRow(group));
+    }
     const note = noteFor(group);
     if (note) body.appendChild(buildNoteElement(note, group));
     section.appendChild(body);
 
-    if (group.path === selectedPath) section.classList.add("is-selected");
+    if (selectedPaths.has(group.path)) section.classList.add("is-selected");
+    if (group.path === selectedPath) section.classList.add("is-primary");
     return section;
+  }
+
+  /**
+   * A row-shaped inline editor for rename and new folder. The input lives in
+   * the rebuilt DOM; a structural rerender recreates and refocuses it.
+   */
+  function buildEditor({ kind, value, error, onCommit, onCancel }) {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "inline-editor";
+    input.value = value ?? "";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    if (error) {
+      input.classList.add("is-invalid");
+      input.title = error;
+    }
+    input.setAttribute("aria-label", kind === "new" ? "New folder name" : "Name");
+    let finished = false;
+
+    const finish = (commit) => {
+      if (finished) return;
+      finished = true;
+      if (input.dataset.detached === "true") return;
+      const next = input.value;
+      if (commit && next !== value) onCommit(next);
+      else if (commit) onCancel();
+      else onCancel();
+    };
+
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+    input.addEventListener("pointerdown", (event) => event.stopPropagation());
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("dblclick", (event) => event.stopPropagation());
+
+    requestAnimationFrame(() => {
+      if (!input.isConnected) return;
+      input.focus();
+      input.select();
+    });
+    return input;
+  }
+
+  function buildNewFolderRow(group) {
+    const row = document.createElement("div");
+    row.className = "file-row file-row--editor";
+    const image = document.createElement("img");
+    image.className = "node-icon";
+    image.alt = "";
+    image.draggable = false;
+    image.width = 15;
+    image.height = 15;
+    image.src = fallbackIconUrl(true);
+    const input = buildEditor({
+      kind: "new",
+      value: editing?.value ?? "",
+      onCommit: (value) => onNewFolderCommit?.(group.path, value),
+      onCancel: () => onNewFolderCancel?.(),
+    });
+    row.append(image, input);
+    return row;
   }
 
   function buildRowElement(row, group) {
@@ -507,6 +638,7 @@ export function createGraphView(options) {
     element.setAttribute("role", "treeitem");
     element.setAttribute("aria-label", node.name);
     if (node.kind === "folder") element.classList.add("is-folder");
+    if (node.kind === "folder") element.dataset.dropPath = node.path;
     if (row.expanded) element.classList.add("is-expanded");
 
     const lead = document.createElement("div");
@@ -518,11 +650,24 @@ export function createGraphView(options) {
     image.width = 15;
     image.height = 15;
     requestIcon(node.path, image, node.kind === "folder");
-    const name = document.createElement("span");
-    name.className = "file-row__name";
-    name.textContent = node.name;
-    name.title = `${node.name}\n${node.path}`;
-    lead.append(image, name);
+    if (editing?.kind === "rename" && editing.path === node.path) {
+      lead.append(
+        image,
+        buildEditor({
+          kind: "rename",
+          value: editing.value ?? node.name,
+          error: editing.error,
+          onCommit: (value) => onRenameCommit?.(node.path, value),
+          onCancel: () => onRenameCancel?.(),
+        }),
+      );
+    } else {
+      const name = document.createElement("span");
+      name.className = "file-row__name";
+      name.textContent = node.name;
+      name.title = `${node.name}\n${node.path}`;
+      lead.append(image, name);
+    }
 
     const tail = document.createElement("div");
     tail.className = "file-row__tail";
@@ -550,24 +695,37 @@ export function createGraphView(options) {
 
     element.append(lead, tail);
     element.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      onSelect(node.path);
+      if (event.target.closest("button, input")) return;
+      onSelect(node.path, event);
     });
     element.addEventListener("dblclick", (event) => {
-      if (event.target.closest("button")) return;
+      if (event.target.closest("button, input")) return;
       if (node.kind === "folder" && !node.isSymlink && !node.isPackage) {
         onToggleExpand(node.path, !row.expanded);
       }
     });
+    element.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onContextMenu?.(node.path, event);
+    });
     element.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
+      if (event.key === "Enter") {
         event.preventDefault();
-        onSelect(node.path);
+        onSelect(node.path, event);
+        onRenameRequested?.(node.path);
+      } else if (event.key === " ") {
+        event.preventDefault();
+        onSelect(node.path, event);
+      } else if (event.key === "F2") {
+        event.preventDefault();
+        onRenameRequested?.(node.path);
       }
     });
 
     rowElements.set(node.path, element);
-    if (node.path === selectedPath) element.classList.add("is-selected");
+    if (selectedPaths.has(node.path)) element.classList.add("is-selected");
+    if (node.path === selectedPath) element.classList.add("is-primary");
     return element;
   }
 
@@ -625,14 +783,22 @@ export function createGraphView(options) {
     if (node.name.endsWith(".icloud")) add("cloud", "Cloud placeholder");
   }
 
-  function applySelection(path, ancestors = selectedPath ? selectedAncestors : new Set()) {
-    selectedPath = path ?? null;
+  function applySelection(
+    paths,
+    primary = selectedPath,
+    ancestors = selectedPath ? selectedAncestors : new Set(),
+  ) {
+    selectedPaths =
+      paths instanceof Set ? new Set(paths) : new Set(paths ?? []);
+    selectedPath = primary ?? null;
     selectedAncestors = ancestors instanceof Set ? ancestors : new Set(ancestors ?? []);
     for (const [rowPath, element] of rowElements) {
-      element.classList.toggle("is-selected", rowPath === selectedPath);
+      element.classList.toggle("is-selected", selectedPaths.has(rowPath));
+      element.classList.toggle("is-primary", rowPath === selectedPath);
     }
     for (const [groupPath, element] of groupElements) {
-      element.classList.toggle("is-selected", groupPath === selectedPath);
+      element.classList.toggle("is-selected", selectedPaths.has(groupPath));
+      element.classList.toggle("is-primary", groupPath === selectedPath);
     }
     for (const edge of edgeElements) {
       const active = Boolean(selectedPath) && selectedAncestors.has(edge.childPath);

@@ -69,10 +69,12 @@ fn executes_every_operation_kind() {
             Operation::Move {
                 source: text(&tree.path().join("a.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
             Operation::Copy {
                 source: text(&tree.path().join("src/inner.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
             Operation::Rename {
                 path: text(&tree.path().join("rename.txt")),
@@ -230,6 +232,7 @@ fn cross_volume_move_copies_verifies_then_trashes_the_source() {
         vec![Operation::Move {
             source: text(&tree.path().join("src")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         true,
     );
@@ -272,6 +275,7 @@ fn cross_volume_move_keeps_the_source_and_trashes_the_copy_when_the_source_trash
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         true,
     );
@@ -326,6 +330,7 @@ fn cross_volume_move_keeps_the_source_when_the_copy_fails() {
         vec![Operation::Move {
             source: text(&locked),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         true,
     );
@@ -372,6 +377,7 @@ fn failed_copy_removes_only_the_partial_tree_it_created() {
         vec![Operation::Copy {
             source: text(&tree.path().join("src")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         false,
     );
@@ -408,6 +414,7 @@ fn stop_after_current_skips_the_remaining_steps() {
             .map(|index| Operation::Move {
                 source: text(&tree.path().join(format!("file-{index}.txt"))),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             })
             .collect(),
         false,
@@ -503,6 +510,7 @@ fn automation_approval_requires_the_root_flag() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         false,
     );
@@ -549,6 +557,7 @@ fn stale_plans_mutate_nothing() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
         false,
     );
@@ -585,6 +594,7 @@ fn applies_a_fifty_item_batch() {
             .map(|index| Operation::Move {
                 source: text(&tree.path().join(format!("batch/file-{index:02}.txt"))),
                 destination_dir: text(&tree.path().join("dest")),
+                destination_name: None,
             })
             .collect(),
         false,

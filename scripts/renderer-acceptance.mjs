@@ -1,0 +1,984 @@
+/**
+ * Renderer acceptance harness for the T5 direct-manipulation UI.
+ *
+ * Runs the real `src/` modules in Chromium with a fake Tauri command bus that
+ * implements plan/apply/undo semantics, so selection, drag targets, external
+ * drop-in, conflicts, warnings, rename, and undo can be exercised without a
+ * filesystem. The external-drag payloads use the same contract as the Rust
+ * window bridge: CSS-pixel positions and a native `copy` flag.
+ *
+ * Usage (no npm install into this repo; Playwright is only a test peer):
+ *
+ *   PLAYWRIGHT_MODULE=/path/to/node_modules/playwright \
+ *     node scripts/renderer-acceptance.mjs
+ *
+ * Run it at deviceScaleFactor 2 as well: the script itself does both passes.
+ * Chromium at DPR 2 is the reproduction the review used for the Finder
+ * coordinate defect; the payloads here are CSS pixels, so a renderer that
+ * divided by `devicePixelRatio` would miss the target.
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const playwrightModule =
+  process.env.PLAYWRIGHT_MODULE || "playwright";
+let chromium;
+try {
+  ({ chromium } = require(playwrightModule));
+} catch (error) {
+  console.error(
+    `Could not load Playwright from "${playwrightModule}".\n` +
+      "Set PLAYWRIGHT_MODULE to a node_modules/playwright directory and retry.\n" +
+      `(${error.message})`,
+  );
+  process.exit(2);
+}
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.resolve(HERE, "..", "src");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+};
+
+const server = http.createServer((request, response) => {
+  const url = new URL(request.url, "http://local");
+  let rel = decodeURIComponent(url.pathname);
+  if (rel === "/") rel = "/index.html";
+  const file = path.join(SRC, rel);
+  if (
+    !file.startsWith(SRC) ||
+    !fs.existsSync(file) ||
+    fs.statSync(file).isDirectory()
+  ) {
+    response.writeHead(404).end("missing");
+    return;
+  }
+  response.writeHead(200, {
+    "content-type": TYPES[path.extname(file)] ?? "application/octet-stream",
+  });
+  fs.createReadStream(file).pipe(response);
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+
+const ROOT = {
+  rootId: "root-1",
+  path: "/Users/tester/fixture",
+  name: "fixture",
+  lastOpenedAt: 1765000000,
+};
+const OTHER = {
+  rootId: "root-2",
+  path: "/Users/tester/other",
+  name: "other",
+  lastOpenedAt: 1764000000,
+};
+const R = ROOT.path;
+const O = OTHER.path;
+
+function node(options) {
+  return {
+    id: options.path,
+    parentId: options.parentId ?? null,
+    name: options.name,
+    path: options.path,
+    kind: options.kind ?? "file",
+    isSymlink: false,
+    isPackage: false,
+    isHidden: Boolean(options.isHidden),
+    hasChildren: options.hasChildren ?? null,
+    childCount: options.childCount ?? null,
+    size: options.size ?? 1024,
+    modifiedAt: options.modifiedAt ?? 1765000000,
+    error: null,
+  };
+}
+
+const FIXTURE = {
+  [R]: [
+    node({ name: "Work", path: `${R}/Work`, kind: "folder", hasChildren: true, childCount: 2, size: null }),
+    node({ name: "Archive", path: `${R}/Archive`, kind: "folder", hasChildren: true, childCount: 0, size: null }),
+    node({ name: "Photos", path: `${R}/Photos`, kind: "folder", hasChildren: true, childCount: 1, size: null }),
+    node({ name: "one.txt", path: `${R}/one.txt` }),
+    node({ name: "two.txt", path: `${R}/two.txt` }),
+    node({ name: "three.txt", path: `${R}/three.txt` }),
+    node({ name: "four.txt", path: `${R}/four.txt` }),
+    node({ name: "five.txt", path: `${R}/five.txt` }),
+    node({ name: "Conflict.txt", path: `${R}/Conflict.txt` }),
+    node({ name: "case.txt", path: `${R}/case.txt` }),
+  ],
+  [`${R}/Work`]: [
+    node({ parentId: `${R}/Work`, name: "Deep", path: `${R}/Work/Deep`, kind: "folder", hasChildren: true, childCount: 0, size: null }),
+    node({ parentId: `${R}/Work`, name: "Conflict.txt", path: `${R}/Work/Conflict.txt` }),
+  ],
+  [`${R}/Work/Deep`]: [],
+  [`${R}/Archive`]: [],
+  [`${R}/Photos`]: [
+    node({ parentId: `${R}/Photos`, name: "shot.png", path: `${R}/Photos/shot.png`, size: 4096 }),
+  ],
+  [O]: [node({ name: "notes.md", path: `${O}/notes.md`, size: 120 })],
+};
+
+/** Fake command bus installed before the app modules run. */
+function installStub({ fixture, ROOT }) {
+  const calls = {
+    invoke: [],
+    plans: [],
+    applies: [],
+    undos: [],
+    nextNames: [],
+  };
+  const listeners = new Map();
+  const plans = new Map();
+  const drops = new Map();
+  const undos = new Map();
+  const dirs = JSON.parse(JSON.stringify(fixture));
+  let planSequence = 0;
+  let undoSequence = 0;
+
+  const parentOf = (value) => value.slice(0, value.lastIndexOf("/")) || "/";
+  const baseName = (value) => value.slice(value.lastIndexOf("/") + 1);
+  const join = (dir, name) => `${dir}/${name}`;
+
+  function exists(target) {
+    return Object.values(dirs).some((nodes) =>
+      nodes.some((entry) => entry.path === target),
+    );
+  }
+
+  function findNode(target) {
+    for (const nodes of Object.values(dirs)) {
+      const found = nodes.find((entry) => entry.path === target);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function removePath(target) {
+    for (const nodes of Object.values(dirs)) {
+      const index = nodes.findIndex((entry) => entry.path === target);
+      if (index >= 0) nodes.splice(index, 1);
+    }
+  }
+
+  function addNode(entry) {
+    const parent = entry.parentId ?? parentOf(entry.path);
+    if (!dirs[parent]) dirs[parent] = [];
+    if (!dirs[parent].some((item) => item.path === entry.path)) {
+      dirs[parent].push(entry);
+    }
+  }
+
+  function nodeAt(target) {
+    return (
+      findNode(target) ?? {
+        id: target,
+        parentId: parentOf(target),
+        name: baseName(target),
+        path: target,
+        kind: "file",
+        isSymlink: false,
+        isPackage: false,
+        isHidden: false,
+        hasChildren: null,
+        childCount: null,
+        size: 1,
+        modifiedAt: 1765000000,
+        error: null,
+      }
+    );
+  }
+
+  function planStep(operation) {
+    const step = {
+      operation,
+      source: "",
+      destination: "",
+      conflict: null,
+      warning: null,
+      externalSource: false,
+    };
+    if (operation.kind === "trash") {
+      step.source = operation.path;
+      return step;
+    }
+    if (operation.kind === "mkdir") {
+      step.destination = join(operation.parentDir, operation.name);
+      if (exists(step.destination)) step.conflict = "exists";
+      return step;
+    }
+    if (operation.kind === "rename") {
+      step.source = operation.path;
+      step.destination = join(parentOf(operation.path), operation.newName);
+      if (exists(step.destination) && step.destination !== operation.path) {
+        step.conflict = "exists";
+      }
+      return step;
+    }
+    step.source = operation.source;
+    step.destination = join(
+      operation.destinationDir,
+      operation.destinationName || baseName(operation.source),
+    );
+    if (
+      exists(step.destination) &&
+      !(operation.kind === "move" && step.destination === operation.source)
+    ) {
+      step.conflict = "exists";
+    }
+    return step;
+  }
+
+  function planOps(rootId, ops) {
+    planSequence += 1;
+    const steps = ops.map(planStep);
+    return {
+      planId: `plan-${planSequence}`,
+      rootId,
+      steps,
+      warnings: [],
+      createdAt: 1765000000,
+      expiresAt: 1765000600,
+    };
+  }
+
+  function planImport(rootId, dropId, destinationDir, mode, items) {
+    const batch = drops.get(dropId);
+    planSequence += 1;
+    const steps = [];
+    const warnings = [];
+    const reserved = new Set();
+    for (const item of items) {
+      const source = batch?.paths?.[item.index];
+      if (!source) {
+        warnings.push(`dropped item ${item.index} is missing from the batch`);
+        continue;
+      }
+      const destination = join(
+        destinationDir,
+        item.destinationName || baseName(source),
+      );
+      if (reserved.has(destination)) {
+        warnings.push(`duplicate drop ignored: ${source}`);
+        continue;
+      }
+      reserved.add(destination);
+      const operation = {
+        kind: mode,
+        source,
+        destinationDir,
+      };
+      if (item.destinationName) operation.destinationName = item.destinationName;
+      steps.push({
+        operation,
+        source,
+        destination,
+        conflict: exists(destination) ? "exists" : null,
+        warning: null,
+        externalSource: true,
+        externalIndex: item.index,
+      });
+    }
+    return {
+      planId: `plan-${planSequence}`,
+      rootId,
+      steps,
+      warnings,
+      createdAt: 1765000000,
+      expiresAt: 1765000600,
+    };
+  }
+
+  function nextAvailableName(dir, name) {
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const extension = dot > 0 ? name.slice(dot) : "";
+    for (let index = 2; index < 100; index += 1) {
+      const candidate = `${stem} ${index}${extension}`;
+      if (!exists(join(dir, candidate))) return candidate;
+    }
+    return `${stem} 100${extension}`;
+  }
+
+  function applyStep(step) {
+    const operation = step.operation;
+    if (operation.kind === "move") {
+      const entry = nodeAt(operation.source);
+      removePath(operation.source);
+      entry.path = step.destination;
+      entry.id = step.destination;
+      entry.name = baseName(step.destination);
+      entry.parentId = parentOf(step.destination);
+      addNode(entry);
+      return;
+    }
+    if (operation.kind === "copy") {
+      const entry = { ...nodeAt(operation.source) };
+      entry.path = step.destination;
+      entry.id = step.destination;
+      entry.name = baseName(step.destination);
+      entry.parentId = parentOf(step.destination);
+      addNode(entry);
+      return;
+    }
+    if (operation.kind === "rename") {
+      const entry = nodeAt(operation.path);
+      removePath(operation.path);
+      entry.path = step.destination;
+      entry.id = step.destination;
+      entry.name = baseName(step.destination);
+      addNode(entry);
+      return;
+    }
+    if (operation.kind === "mkdir") {
+      addNode({
+        id: step.destination,
+        parentId: parentOf(step.destination),
+        name: baseName(step.destination),
+        path: step.destination,
+        kind: "folder",
+        isSymlink: false,
+        isPackage: false,
+        isHidden: false,
+        hasChildren: true,
+        childCount: 0,
+        size: null,
+        modifiedAt: 1765000000,
+        error: null,
+      });
+      dirs[step.destination] = dirs[step.destination] ?? [];
+      return;
+    }
+    if (operation.kind === "trash") {
+      removePath(step.source);
+    }
+  }
+
+  function applyPlan(rootId, planId) {
+    const plan = plans.get(planId);
+    calls.applies.push({ planId, rootId });
+    let completed = 0;
+    const errors = [];
+    plan.steps.forEach((step, index) => {
+      try {
+        applyStep(step);
+        completed += 1;
+        window.__emit("op-progress", {
+          planId,
+          index,
+          status: "completed",
+          source: step.source,
+          destination: step.destination,
+        });
+      } catch (error) {
+        errors.push({
+          index,
+          source: step.source,
+          destination: step.destination,
+          error: String(error),
+        });
+      }
+    });
+    undoSequence += 1;
+    const token = `undo-${undoSequence}`;
+    if (completed > 0) undos.set(token, plan);
+    return {
+      completed,
+      failed: errors.length,
+      undoToken: completed > 0 ? token : null,
+      errors,
+    };
+  }
+
+  function undo(token) {
+    const plan = undos.get(token);
+    if (!plan) throw new Error("unknown undo token");
+    calls.undos.push(token);
+    for (const step of [...plan.steps].reverse()) {
+      const operation = step.operation;
+      if (operation.kind === "move") {
+        const entry = nodeAt(step.destination);
+        removePath(step.destination);
+        entry.path = operation.source;
+        entry.id = operation.source;
+        entry.name = baseName(operation.source);
+        entry.parentId = parentOf(operation.source);
+        addNode(entry);
+      } else if (operation.kind === "copy" || operation.kind === "mkdir") {
+        removePath(step.destination);
+      } else if (operation.kind === "rename") {
+        const entry = nodeAt(step.destination);
+        removePath(step.destination);
+        entry.path = operation.path;
+        entry.id = operation.path;
+        entry.name = baseName(operation.path);
+        addNode(entry);
+      }
+    }
+    undos.delete(token);
+    return null;
+  }
+
+  async function invoke(command, args = {}) {
+    calls.invoke.push(command);
+    switch (command) {
+      case "app_info":
+        return { name: "FoldGraph", version: "0.1.0" };
+      case "current_root":
+        return ROOT;
+      case "recents":
+        return [ROOT];
+      case "open_root":
+      case "close_root":
+      case "pick_folder":
+      case "reveal":
+      case "open_path":
+      case "stop_plan":
+        return null;
+      case "list_children": {
+        const nodes = dirs[args.dir];
+        if (!nodes) throw new Error(`unknown dir: ${args.dir}`);
+        return { nodes, total: nodes.length, truncated: false };
+      }
+      case "node_details":
+        return {
+          permissions: "rw-r--r--",
+          symlinkTarget: null,
+          size: 1024,
+          modifiedAt: 1765000000,
+        };
+      case "get_icon":
+        return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      case "plan_ops": {
+        const plan = planOps(args.rootId, args.ops);
+        plans.set(plan.planId, plan);
+        calls.plans.push({ command, ops: args.ops, planId: plan.planId, steps: plan.steps });
+        return plan;
+      }
+      case "plan_import": {
+        const plan = planImport(
+          args.rootId,
+          args.dropId,
+          args.destinationDir,
+          args.mode,
+          args.items,
+        );
+        plans.set(plan.planId, plan);
+        calls.plans.push({
+          command,
+          dropId: args.dropId,
+          destinationDir: args.destinationDir,
+          mode: args.mode,
+          items: args.items,
+          planId: plan.planId,
+        });
+        return plan;
+      }
+      case "next_available_name": {
+        const name = nextAvailableName(args.dir, args.name);
+        calls.nextNames.push({ dir: args.dir, name: args.name, result: name });
+        return name;
+      }
+      case "apply_plan":
+        return applyPlan(args.rootId, args.planId);
+      case "undo":
+        return undo(args.token);
+      case "journal_tail":
+        return [];
+      default:
+        throw new Error(`unexpected command: ${command}`);
+    }
+  }
+
+  window.__TAURI_CALLS__ = calls;
+  window.__TAURI__ = {
+    core: { invoke },
+    event: {
+      listen: async (name, handler) => {
+        const handlers = listeners.get(name) ?? [];
+        handlers.push(handler);
+        listeners.set(name, handlers);
+        return () => {
+          const current = listeners.get(name) ?? [];
+          listeners.set(
+            name,
+            current.filter((candidate) => candidate !== handler),
+          );
+        };
+      },
+    },
+  };
+  window.__emit = (name, payload) => {
+    (window.__EMITTED__ ??= []).push({ name, payload });
+    for (const handler of listeners.get(name) ?? []) handler({ payload });
+  };
+  window.__FAKE__ = {
+    exists,
+    dirs: () => dirs,
+    list: (dir) => dirs[dir] ?? [],
+    recordDrop(paths) {
+      const id = `drop-${drops.size + 1}`;
+      drops.set(id, { paths });
+      return id;
+    },
+    findNode,
+  };
+}
+
+const results = [];
+function check(name, ok, detail) {
+  results.push({ name, ok, detail });
+  console.log(
+    `${ok ? "PASS" : "FAIL"} ${name}${
+      detail !== undefined ? ` — ${JSON.stringify(detail)}` : ""
+    }`,
+  );
+}
+
+async function runPass(deviceScaleFactor) {
+  console.log(`\n=== Chromium pass, deviceScaleFactor=${deviceScaleFactor} ===`);
+  const browser = await chromium.launch();
+  const page = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  const consoleErrors = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("pageerror", (error) =>
+    consoleErrors.push(`pageerror: ${error.message}`),
+  );
+  await page.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await page.goto(`http://127.0.0.1:${port}/index.html`);
+  await page.waitForSelector(`[data-path="${R}/Work"]`, { timeout: 15000 });
+  await page.waitForTimeout(300);
+
+  const prefix = `dpr${deviceScaleFactor}`;
+
+  check(`${prefix}: boot renders groups`, (await page.locator(".dir-group").count()) >= 3);
+
+  const externalTarget = await findExternalTarget();
+  check(`${prefix}: found a right-side group target`, Boolean(externalTarget), externalTarget);
+
+  if (externalTarget) {
+    const outside = `${R}/../incoming`;
+    const source = `${outside}/dropped.txt`;
+    const report = await emitExternal({
+      paths: [source],
+      point: externalTarget.point,
+      copy: false,
+    });
+    const plan = report.plans.at(-1);
+    check(
+      `${prefix}: external drop hits the group under the CSS point`,
+      plan?.command === "plan_import" &&
+        plan.destinationDir === externalTarget.path &&
+        plan.mode === "move",
+      plan,
+    );
+    check(
+      `${prefix}: imported file appears in the target folder`,
+      await page.evaluate(
+        ({ dir, name }) =>
+          window.__FAKE__
+            .list(dir)
+            .some((entry) => entry.name === name),
+        { dir: externalTarget.path, name: "dropped.txt" },
+      ),
+    );
+
+    const copyTarget = (await findExternalTarget()) ?? externalTarget;
+    const copySource = `${outside}/copied.txt`;
+    const copyReport = await emitExternal({
+      paths: [copySource],
+      point: copyTarget.point,
+      copy: true,
+    });
+    const copyPlan = copyReport.plans.at(-1);
+    check(
+      `${prefix}: native copy flag selects copy mode`,
+      copyPlan?.command === "plan_import" && copyPlan.mode === "copy",
+      copyPlan,
+    );
+    check(
+      `${prefix}: copied file lands with a new name if needed`,
+      await page.evaluate(
+        ({ dir }) =>
+          window.__FAKE__
+            .list(dir)
+            .some((entry) => entry.name.startsWith("copied")),
+        { dir: copyTarget.path },
+      ),
+    );
+  }
+  async function emitExternal({ paths, point, copy }) {
+    const before = await page.evaluate(() => ({
+      plans: window.__TAURI_CALLS__.plans.length,
+      applies: window.__TAURI_CALLS__.applies.length,
+      undos: window.__TAURI_CALLS__.undos.length,
+    }));
+    const dropId = await page.evaluate(
+      (batch) => window.__FAKE__.recordDrop(batch),
+      paths,
+    );
+    await page.evaluate(
+      ({ dropId, point, copy, paths }) => {
+        window.__emit("external-drag", {
+          phase: "enter",
+          dropId,
+          paths,
+          position: point,
+          copy,
+        });
+        window.__emit("external-drag", {
+          phase: "over",
+          dropId: null,
+          paths: [],
+          position: point,
+          copy,
+        });
+        window.__emit("external-drag", {
+          phase: "drop",
+          dropId,
+          paths,
+          position: point,
+          copy,
+        });
+      },
+      { dropId, point, copy, paths },
+    );
+    try {
+      await page.waitForFunction(
+        (counts) =>
+          window.__TAURI_CALLS__.plans.length > counts.plans &&
+          window.__TAURI_CALLS__.applies.length > counts.applies,
+        before,
+        { timeout: 8000 },
+      );
+    } catch (error) {
+      const state = await page.evaluate(() => ({
+        invoke: window.__TAURI_CALLS__.invoke,
+        plans: window.__TAURI_CALLS__.plans,
+        applies: window.__TAURI_CALLS__.applies,
+        toast: document.getElementById("toast-text")?.textContent ?? null,
+        toastHidden: document.getElementById("toast")?.hidden ?? null,
+        sheetHidden: document.getElementById("sheet-layer")?.hidden ?? null,
+        sheetTitle: document.getElementById("sheet-title")?.textContent ?? null,
+        progressHidden: document.getElementById("progress-layer")?.hidden ?? null,
+        emitted: window.__EMITTED__ ?? [],
+      }));
+      console.log("DEBUG after timeout", JSON.stringify(state, null, 2));
+      throw error;
+    }
+    // Let runBatch's refresh and closing progress sheet finish before the next
+    // batch: the sheet covers the window and would swallow the next drop.
+    await page
+      .waitForFunction(
+        () =>
+          document.getElementById("progress-layer")?.hidden !== false &&
+          document.getElementById("sheet-layer")?.hidden !== false,
+        undefined,
+        { timeout: 8000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(150);
+    return page.evaluate(() => ({
+      plans: window.__TAURI_CALLS__.plans,
+      applies: window.__TAURI_CALLS__.applies,
+    }));
+  }
+
+  /** Resolve a group header that a halved x coordinate would not hit. */
+  async function findExternalTarget() {
+    return page.evaluate(() => {
+      const groups = [...document.querySelectorAll(".dir-group")];
+      for (const group of groups) {
+        const header = group.querySelector(".dir-group__header");
+        if (!header) continue;
+        const rect = header.getBoundingClientRect();
+        const point = {
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+        };
+        if (point.x < 420) continue;
+        const halved = document.elementFromPoint(point.x / 2, point.y);
+        const halvedPath =
+          halved?.closest("[data-drop-path]")?.dataset.dropPath ?? null;
+        if (halvedPath === group.dataset.dropPath) continue;
+        return { point, path: group.dataset.dropPath };
+      }
+      return null;
+    });
+  }
+
+  // Empty canvas targets the open root (plan step 5: root over empty canvas).
+  await page.evaluate(() => window.foldgraph?.graph?.fit?.());
+  const canvasPoint = await page.evaluate(() => {
+    for (let y = 700; y < 980; y += 20) {
+      for (let x = 700; x < 1450; x += 20) {
+        const element = document.elementFromPoint(x, y);
+        if (!element) continue;
+        const holder = element.closest("[data-drop-path]");
+        if (holder && holder.id === "viewport") return { x, y };
+      }
+    }
+    return null;
+  });
+  if (canvasPoint) {
+    const report = await emitExternal({
+      paths: [`${R}/../incoming/canvas.txt`],
+      point: canvasPoint,
+      copy: false,
+    });
+    const plan = report.plans.at(-1);
+    check(
+      `${prefix}: empty canvas targets the open root`,
+      plan?.command === "plan_import" && plan.destinationDir === R,
+      plan,
+    );
+  } else {
+    check(`${prefix}: empty canvas targets the open root`, false, "no empty canvas point");
+  }
+
+  // A drop with a duplicate basename warns when no conflict sheet opens.
+  const warningReport = await emitExternal({
+    paths: [`${R}/../incoming/a/same.txt`, `${R}/../incoming/b/same.txt`],
+    point: canvasPoint ?? externalTarget?.point,
+    copy: false,
+  });
+  const warningPlan = warningReport.plans.at(-1);
+  const warningToast = await page.evaluate(
+    () => document.getElementById("toast-text")?.textContent ?? "",
+  );
+  check(
+    `${prefix}: plan warnings are visible without a conflict sheet`,
+    warningPlan?.items?.length === 2 && warningToast.includes("duplicate drop"),
+    { items: warningPlan?.items, toast: warningToast },
+  );
+
+  // Five-item multi-select, one plan, one undo.
+  await page.click("#btn-files");
+  await page.waitForTimeout(250);
+  const five = ["one.txt", "two.txt", "three.txt", "four.txt", "five.txt"];
+  await page.click(`[data-path="${R}/one.txt"]`);
+  for (const name of five.slice(1)) {
+    await page.click(`[data-path="${R}/${name}"]`, { modifiers: ["Meta"] });
+  }
+  const selectionCount = await page.evaluate(
+    () => window.foldgraph?.state?.selection?.size ?? 0,
+  );
+  check(`${prefix}: five rows selected`, selectionCount === 5, selectionCount);
+
+  const workHeader = await page
+    .locator(`[data-path="${R}/Work"] .dir-group__header`)
+    .boundingBox();
+  const sourceRow = await page
+    .locator(`[data-path="${R}/five.txt"]`)
+    .boundingBox();
+  if (workHeader && sourceRow) {
+    await page.mouse.move(
+      sourceRow.x + sourceRow.width / 2,
+      sourceRow.y + sourceRow.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      sourceRow.x + sourceRow.width / 2 + 12,
+      sourceRow.y + sourceRow.height / 2 + 12,
+      { steps: 3 },
+    );
+    await page.mouse.move(
+      workHeader.x + workHeader.width / 2,
+      workHeader.y + workHeader.height / 2,
+      { steps: 8 },
+    );
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+  }
+  const moveCall = await page.evaluate(() =>
+    [...window.__TAURI_CALLS__.plans]
+      .reverse()
+      .find(
+        (plan) =>
+          plan.command === "plan_ops" &&
+          plan.ops?.filter((operation) => operation.kind === "move").length === 5,
+      ),
+  );
+  check(
+    `${prefix}: five selected rows move in one plan`,
+    Boolean(moveCall) && moveCall.ops.length === 5,
+    moveCall?.ops?.length,
+  );
+  check(
+    `${prefix}: the move landed in the target folder`,
+    await page.evaluate(
+      ({ dir, names }) =>
+        names.every((name) =>
+          window.__FAKE__.list(dir).some((entry) => entry.name === name),
+        ),
+      { dir: `${R}/Work`, names: five.map((name) => `${name}`) },
+    ),
+  );
+
+  await page.click("#btn-undo");
+  await page.waitForTimeout(500);
+  const undone = await page.evaluate(
+    (root) =>
+      ["one", "two", "three", "four", "five"].every((name) =>
+        window.__FAKE__
+          .list(root)
+          .some((entry) => entry.name === `${name}.txt`),
+      ),
+    R,
+  );
+  check(`${prefix}: one Undo restores all five rows`, undone);
+
+  // Folder into its own descendant is rejected before planning.
+  const plansBefore = await page.evaluate(
+    () => window.__TAURI_CALLS__.plans.length,
+  );
+  const workGroup = await page
+    .locator(`[data-path="${R}/Work"] .dir-group__header`)
+    .boundingBox();
+  const deepGroup =
+    (await page
+      .locator(`[data-path="${R}/Work/Deep"] .dir-group__header`)
+      .boundingBox()
+      .catch(() => null)) ??
+    (await page
+      .locator(`[data-path="${R}/Work/Deep"]`)
+      .first()
+      .boundingBox()
+      .catch(() => null));
+  if (workGroup && deepGroup) {
+    await page.mouse.move(
+      workGroup.x + workGroup.width / 2,
+      workGroup.y + workGroup.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      workGroup.x + workGroup.width / 2 + 12,
+      workGroup.y + workGroup.height / 2 + 12,
+      { steps: 3 },
+    );
+    await page.mouse.move(
+      deepGroup.x + deepGroup.width / 2,
+      deepGroup.y + deepGroup.height / 2,
+      { steps: 8 },
+    );
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+  }
+  const afterDescendant = await page.evaluate(
+    () => window.__TAURI_CALLS__.plans.length,
+  );
+  const descendantToast = await page.evaluate(
+    () => document.getElementById("toast-text")?.textContent ?? "",
+  );
+  check(
+    `${prefix}: folder into its own descendant is blocked before planning`,
+    afterDescendant === plansBefore &&
+      descendantToast.includes("can’t be moved into itself"),
+    { afterDescendant, plansBefore, toast: descendantToast },
+  );
+
+  // Conflict sheet: Keep Both is the default and re-plans with a free name.
+  await page.evaluate(() => window.foldgraph.store.clearSelection());
+  await page.click(`[data-path="${R}/Conflict.txt"]`);
+  const workHeader2 = await page
+    .locator(`[data-path="${R}/Work"] .dir-group__header`)
+    .boundingBox();
+  const conflictRow = await page
+    .locator(`[data-path="${R}/Conflict.txt"]`)
+    .first()
+    .boundingBox();
+  if (workHeader2 && conflictRow) {
+    await page.mouse.move(
+      conflictRow.x + conflictRow.width / 2,
+      conflictRow.y + conflictRow.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      conflictRow.x + conflictRow.width / 2 + 12,
+      conflictRow.y + conflictRow.height / 2 + 12,
+      { steps: 3 },
+    );
+    await page.mouse.move(
+      workHeader2.x + workHeader2.width / 2,
+      workHeader2.y + workHeader2.height / 2,
+      { steps: 8 },
+    );
+    await page.mouse.up();
+    await page.waitForSelector(".conflict-row", { timeout: 5000 });
+  }
+  const keepBothActive = await page.evaluate(() => {
+    const row = document.querySelector(".conflict-row");
+    return row?.querySelector(".conflict-choice.is-active")?.textContent ?? null;
+  });
+  check(`${prefix}: conflict sheet defaults to Keep Both`, keepBothActive === "Keep Both", keepBothActive);
+  await page.click('.conflict-choice-group .conflict-choice:has-text("Keep Both")');
+  await page.click('#sheet-footer button:has-text("Continue")');
+  await page.waitForTimeout(700);
+  const keepPlan = await page.evaluate(() =>
+    [...window.__TAURI_CALLS__.plans]
+      .reverse()
+      .find(
+        (plan) =>
+          plan.command === "plan_ops" &&
+          plan.ops?.some((operation) => operation.destinationName),
+      ),
+  );
+  check(
+    `${prefix}: Keep Both re-plans with a free destinationName`,
+    Boolean(keepPlan) &&
+      keepPlan.ops.some(
+        (operation) => operation.destinationName === "Conflict 2.txt",
+      ),
+    keepPlan?.ops,
+  );
+
+  // Context menu has the nine T5 actions.
+  await page.click(`[data-path="${R}/Archive"]`, { button: "right" });
+  await page.waitForTimeout(250);
+  const menuLabels = await page.evaluate(() =>
+    [...document.querySelectorAll("#context-menu .context-menu__item")]
+      .map((item) => item.textContent.trim())
+      .filter(Boolean),
+  );
+  check(
+    `${prefix}: context menu lists the nine actions`,
+    menuLabels.length === 9 &&
+      ["Open", "Reveal", "Rename", "New Folder", "Copy", "Move To…", "Move to Trash", "Copy Path", "Get Info"].every(
+        (label) => menuLabels.some((text) => text.startsWith(label)),
+      ),
+    menuLabels,
+  );
+  await page.keyboard.press("Escape");
+
+  check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
+
+  await browser.close();
+  return results.filter((result) => result.name.startsWith(prefix));
+}
+
+const first = await runPass(1);
+const second = await runPass(2);
+server.close();
+
+const all = [...first, ...second];
+const failed = all.filter((result) => !result.ok);
+console.log(
+  `\n${all.length - failed.length}/${all.length} checks passed ` +
+    `(${first.length} at DPR 1, ${second.length} at DPR 2)`,
+);
+process.exit(failed.length > 0 ? 1 : 0);
