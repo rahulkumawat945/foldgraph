@@ -294,12 +294,13 @@ export function createDragController({
 
   function beginInternalDrag(event) {
     if (!session) return;
+    const origin = session.sources[0];
     const selected = store.selectedPaths();
     const primary = store.state.selected;
-    let sources =
-      primary && selected.includes(primary) && selected.length > 0
-        ? selected
-        : [session.sources[0]];
+    let sources = store.isSelected(origin)
+      ? selected
+      : [origin];
+    if (sources.length === 0) sources = [origin];
     sources = sources.filter((path) => path !== currentRoot());
     if (sources.length === 0) {
       cleanup();
@@ -309,7 +310,7 @@ export function createDragController({
     session.armed = true;
     session.active = true;
     session.sources = sources;
-    session.primary = primary;
+    session.primary = sources.length === 1 ? sources[0] : primary;
     session.copy = event.altKey || altHeld;
     document.body.classList.add("is-dragging");
     viewport.classList.add("is-dragging");
