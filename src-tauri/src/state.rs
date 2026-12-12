@@ -15,6 +15,7 @@ use crate::core::icons::{self, IconCache, IconKey};
 use crate::core::inspect::{self, NodeDetails};
 use crate::core::journal::{Journal, JournalEntry};
 use crate::core::path_safety::{self, RootDir};
+use crate::core::permissions::{self, PermissionHint};
 use crate::core::plan::{
     self, ApplyResult, ImportItem, ImportMode, Operation, OperationPlan, StoredPlan,
     SystemVolumeProbe,
@@ -22,6 +23,7 @@ use crate::core::plan::{
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
 use crate::core::undo::{self, UndoRecord};
+use crate::core::watch::{self, FsSink, WatchManager};
 use uuid::Uuid;
 
 /// Maximum number of unconsumed plans kept in memory.
@@ -167,6 +169,7 @@ pub struct AppState {
     journal: Mutex<Journal>,
     automation: Mutex<HashSet<String>>,
     stops: Mutex<HashSet<String>>,
+    watches: Mutex<WatchManager>,
 }
 
 impl AppState {
@@ -183,6 +186,7 @@ impl AppState {
             journal: Mutex::new(Journal::new(app_data_dir)),
             automation: Mutex::new(HashSet::new()),
             stops: Mutex::new(HashSet::new()),
+            watches: Mutex::new(WatchManager::new()),
         }
     }
 
@@ -219,6 +223,9 @@ impl AppState {
                 .map_err(|error| Self::command_error("close_root", error))?;
             roots.recents_write()
         };
+        // The watch set is independent of the registry lock and never I/O
+        // under `roots`; drop it only after the root is gone.
+        self.watches().clear(root_id);
         match write {
             Ok(write) => {
                 if let Err(error) = write.write() {
@@ -248,6 +255,88 @@ impl AppState {
 
         scan::list_children(&root, Path::new(dir), DEFAULT_ENTRY_LIMIT)
             .map_err(|error| Self::command_error("list_children", error))
+    }
+
+    /// Replace the watch set for one root with the root plus the eligible
+    /// expanded directories. Paths are resolved through the root, symlinks are
+    /// skipped, and vanished or unreadable directories are left out instead of
+    /// failing the whole update.
+    ///
+    /// Returns the directories actually watched.
+    pub fn watch_dirs(
+        &self,
+        root_id: &str,
+        dirs: &[String],
+        sink: FsSink,
+    ) -> Result<Vec<PathBuf>, String> {
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("watch_dirs", error))?;
+
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        let canonical_root = root.canonical().to_path_buf();
+        seen.insert(canonical_root.clone());
+        wanted.push(canonical_root);
+
+        for raw in dirs {
+            if wanted.len() >= watch::MAX_WATCHED_DIRS {
+                break;
+            }
+            let requested = Path::new(raw);
+            let leaf = match root.resolve_leaf(requested) {
+                Ok(leaf) => leaf,
+                Err(error) => {
+                    eprintln!("foldgraph watch_dirs: skipping {raw}: {error}");
+                    continue;
+                }
+            };
+            match fs::symlink_metadata(&leaf) {
+                Ok(metadata) if metadata.file_type().is_symlink() => continue,
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    eprintln!("foldgraph watch_dirs: skipping {raw}: {error}");
+                    continue;
+                }
+            }
+            let resolved = match root.resolve_existing(requested) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    eprintln!("foldgraph watch_dirs: skipping {raw}: {error}");
+                    continue;
+                }
+            };
+            if seen.insert(resolved.clone()) {
+                wanted.push(resolved);
+            }
+        }
+
+        let update = self
+            .watches()
+            .replace(root_id, wanted, sink)
+            .map_err(|error| Self::command_error("watch_dirs", error))?;
+        for failure in &update.failures {
+            eprintln!(
+                "foldgraph watch_dirs: could not watch {}: {}",
+                failure.path.display(),
+                failure.error
+            );
+        }
+        Ok(update.watched)
+    }
+
+    /// The macOS TCC hint for a root inside Desktop, Documents, Downloads, or
+    /// a removable volume. `None` on other platforms or ordinary folders.
+    pub fn permission_hint(&self, root_id: &str) -> Result<Option<PermissionHint>, String> {
+        let root_path = self.root_path(root_id)?;
+        Ok(permissions::hint_for(&root_path))
+    }
+
+    /// The directories currently watched for one root. Used by diagnostics
+    /// and tests; the renderer never needs this.
+    pub fn watched_dirs(&self, root_id: &str) -> Vec<PathBuf> {
+        self.watches().watched(root_id)
     }
 
     /// Return a cached or freshly extracted icon as a data URL.
@@ -644,6 +733,12 @@ impl AppState {
 
     fn stops(&self) -> MutexGuard<'_, HashSet<String>> {
         self.stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn watches(&self) -> MutexGuard<'_, WatchManager> {
+        self.watches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

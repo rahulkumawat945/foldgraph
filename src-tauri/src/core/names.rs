@@ -29,6 +29,11 @@ impl Platform {
             Self::Linux
         }
     }
+
+    /// Windows and macOS default volumes are case-insensitive; Linux is not.
+    pub fn is_case_insensitive(self) -> bool {
+        !matches!(self, Self::Linux)
+    }
 }
 
 impl fmt::Display for Platform {
@@ -224,5 +229,12 @@ mod tests {
                 "Linux should allow {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_linux_is_case_sensitive() {
+        assert!(Platform::MacOs.is_case_insensitive());
+        assert!(Platform::Windows.is_case_insensitive());
+        assert!(!Platform::Linux.is_case_insensitive());
     }
 }

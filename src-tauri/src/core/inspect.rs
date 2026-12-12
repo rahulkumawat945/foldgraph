@@ -14,6 +14,8 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
+use super::errors::describe_io;
+
 /// Extra facts shown in the inspector for one node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +43,7 @@ impl fmt::Display for InspectError {
         match self {
             Self::NotFound(path) => write!(formatter, "path does not exist: {}", path.display()),
             Self::Io { path, source } => {
-                write!(formatter, "cannot inspect {}: {source}", path.display())
+                formatter.write_str(&describe_io("cannot inspect", path, source))
             }
         }
     }

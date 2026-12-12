@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::errors::describe_io;
 use super::names::{self, Platform};
 use super::path_safety::{PathSafetyError, RootDir};
 
@@ -185,7 +186,7 @@ impl fmt::Display for PlanError {
             Self::Empty => write!(formatter, "add at least one operation"),
             Self::Path(error) => write!(formatter, "{error}"),
             Self::Io { path, source } => {
-                write!(formatter, "cannot read {}: {source}", path.display())
+                formatter.write_str(&describe_io("cannot read", path, source))
             }
             Self::InvalidOperation(message) => formatter.write_str(message),
             Self::FolderIntoItself {
@@ -672,7 +673,7 @@ pub fn plan_import_with(
         let check = names::validate_name(&name, platform);
         apply_name_check(&mut step, check);
         if !step.is_blocked() {
-            if let Some(conflict) = destination_conflict(&step)? {
+            if let Some(conflict) = destination_conflict(&step, platform)? {
                 step.conflict = merge_conflict(step.conflict, conflict);
             }
         }
@@ -752,27 +753,47 @@ pub fn plan_import_with(
     })
 }
 
-/// The first free `name 2.ext` / `name 2` in `dir`, case-insensitively.
+/// The first free `name 2.ext` / `name 2` in `dir` for the host platform.
 pub fn next_available_name(root: &RootDir, dir_raw: &str, name: &str) -> Result<String, PlanError> {
+    next_available_name_with(root, dir_raw, name, Platform::current())
+}
+
+/// Like [`next_available_name`], with explicit case rules so Linux Keep Both
+/// can use exact names while macOS/Windows avoid case-insensitive collisions.
+pub fn next_available_name_with(
+    root: &RootDir,
+    dir_raw: &str,
+    name: &str,
+    platform: Platform,
+) -> Result<String, PlanError> {
     let dir = existing_directory(root, dir_raw)?;
     let used = directory_names(&dir)?;
-    Ok(first_available_name(name, &used))
+    Ok(first_available_name(name, &used, platform))
 }
 
 /// Pure helper behind [`next_available_name`].
-pub fn first_available_name(name: &str, used: &HashSet<String>) -> String {
-    if !used.contains(&name.to_lowercase()) {
+pub fn first_available_name(name: &str, used: &[String], platform: Platform) -> String {
+    if !names_taken(name, used, platform) {
         return name.to_owned();
     }
 
     let (stem, extension) = split_extension(name);
     for counter in 2..10_000_u32 {
         let candidate = format!("{stem} {counter}{extension}");
-        if !used.contains(&candidate.to_lowercase()) {
+        if !names_taken(&candidate, used, platform) {
             return candidate;
         }
     }
     format!("{stem} {}{extension}", Uuid::new_v4().simple())
+}
+
+fn names_taken(candidate: &str, used: &[String], platform: Platform) -> bool {
+    if platform.is_case_insensitive() {
+        let target = candidate.to_lowercase();
+        used.iter().any(|name| name.to_lowercase() == target)
+    } else {
+        used.iter().any(|name| name == candidate)
+    }
 }
 
 /// Split a name into the part before the extension, keeping dotfiles whole.
@@ -783,8 +804,8 @@ fn split_extension(name: &str) -> (String, String) {
     }
 }
 
-fn directory_names(dir: &Path) -> Result<HashSet<String>, PlanError> {
-    let mut names = HashSet::new();
+fn directory_names(dir: &Path) -> Result<Vec<String>, PlanError> {
+    let mut names = Vec::new();
     for entry in fs::read_dir(dir).map_err(|source| PlanError::Io {
         path: dir.to_path_buf(),
         source,
@@ -793,7 +814,7 @@ fn directory_names(dir: &Path) -> Result<HashSet<String>, PlanError> {
             path: dir.to_path_buf(),
             source,
         })?;
-        names.insert(entry.file_name().to_string_lossy().to_lowercase());
+        names.push(entry.file_name().to_string_lossy().into_owned());
     }
     Ok(names)
 }
@@ -865,7 +886,7 @@ fn normalize(
             let check = names::validate_name(&name, platform);
             apply_name_check(&mut step, check);
             if !step.is_blocked() {
-                if let Some(conflict) = destination_conflict(&step)? {
+                if let Some(conflict) = destination_conflict(&step, platform)? {
                     step.conflict = merge_conflict(step.conflict, conflict);
                 }
             }
@@ -907,7 +928,7 @@ fn normalize(
             let check = names::validate_name(&name, platform);
             apply_name_check(&mut step, check);
             if !step.is_blocked() {
-                if let Some(conflict) = destination_conflict(&step)? {
+                if let Some(conflict) = destination_conflict(&step, platform)? {
                     step.conflict = merge_conflict(step.conflict, conflict);
                 }
             }
@@ -958,7 +979,7 @@ fn normalize(
                         step.conflict = merge_conflict(step.conflict, Conflict::Exists);
                     }
                 } else {
-                    let matches = case_matches(&parent, &new_name)?;
+                    let matches = case_matches(&parent, &new_name, platform)?;
                     let other = matches.iter().any(|candidate| candidate != &step.source);
                     let source_match = matches.iter().any(|candidate| candidate == &step.source);
                     if other {
@@ -992,7 +1013,7 @@ fn normalize(
             apply_name_check(&mut step, check);
             if !step.is_blocked()
                 && (fs::symlink_metadata(&step.destination).is_ok()
-                    || !case_matches(&parent, &name)?.is_empty())
+                    || !case_matches(&parent, &name, platform)?.is_empty())
             {
                 step.conflict = merge_conflict(step.conflict, Conflict::Exists);
             }
@@ -1026,7 +1047,13 @@ fn apply_name_check(step: &mut PlanStep, check: names::NameCheck) {
 }
 
 /// Conflict for a move/copy destination: exact or case-insensitive collision.
-fn destination_conflict(step: &PlanStep) -> Result<Option<Conflict>, PlanError> {
+///
+/// The case-insensitive pass only runs on macOS/Windows; Linux volumes are
+/// case-sensitive, so `Foo` may sit beside `foo`.
+fn destination_conflict(
+    step: &PlanStep,
+    platform: Platform,
+) -> Result<Option<Conflict>, PlanError> {
     if fs::symlink_metadata(&step.destination).is_ok() {
         return Ok(Some(Conflict::Exists));
     }
@@ -1040,13 +1067,16 @@ fn destination_conflict(step: &PlanStep) -> Result<Option<Conflict>, PlanError> 
         .destination
         .parent()
         .ok_or_else(|| PlanError::InvalidOperation("destination has no parent".to_owned()))?;
-    if !case_matches(parent, &name)?.is_empty() {
+    if !case_matches(parent, &name, platform)?.is_empty() {
         return Ok(Some(Conflict::Exists));
     }
     Ok(None)
 }
 
-fn case_matches(dir: &Path, name: &str) -> Result<Vec<PathBuf>, PlanError> {
+fn case_matches(dir: &Path, name: &str, platform: Platform) -> Result<Vec<PathBuf>, PlanError> {
+    if !platform.is_case_insensitive() {
+        return Ok(Vec::new());
+    }
     let target = name.to_lowercase();
     let mut matches = Vec::new();
     for entry in fs::read_dir(dir).map_err(|source| PlanError::Io {
@@ -1118,4 +1148,45 @@ fn source_name(path: &Path) -> Result<String, PlanError> {
 
 fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_matching_is_skipped_on_linux() {
+        let dir = std::env::temp_dir().join(format!(
+            "foldgraph-plan-case-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        fs::write(dir.join("Foo"), b"x").expect("file");
+
+        assert!(case_matches(&dir, "foo", Platform::Linux)
+            .expect("linux")
+            .is_empty());
+        assert_eq!(
+            case_matches(&dir, "foo", Platform::MacOs)
+                .expect("macos")
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_both_follows_the_platform_case_rule() {
+        let used = vec!["Report.TXT".to_owned()];
+        assert_eq!(
+            first_available_name("report.txt", &used, Platform::Linux),
+            "report.txt"
+        );
+        assert_eq!(
+            first_available_name("report.txt", &used, Platform::MacOs),
+            "report 2.txt"
+        );
+    }
 }

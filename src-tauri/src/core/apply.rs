@@ -17,6 +17,9 @@ use std::time::Duration;
 use serde::Serialize;
 use uuid::Uuid;
 
+#[cfg(windows)]
+use super::errors::is_windows_lock_error;
+use super::errors::{describe_io, describe_io_between, describe_trash};
 use super::journal::{self, JournalEntry};
 use super::path_safety::{PathSafetyError, RootDir};
 use super::plan::{ApplyResult, PlanStep, StepError, StoredPlan, Strategy};
@@ -34,6 +37,8 @@ pub struct OpProgress {
     pub destination: String,
     pub status: String,
     pub error: Option<String>,
+    /// True when this move copies, verifies, then trashes the source.
+    pub cross_volume: bool,
 }
 
 /// Who approved the batch.
@@ -73,8 +78,7 @@ pub struct SystemTrash;
 
 impl TrashSink for SystemTrash {
     fn delete(&self, path: &Path) -> Result<(), String> {
-        trash::delete(path)
-            .map_err(|error| format!("cannot move {} to Trash: {error}", path.display()))
+        trash::delete(path).map_err(|error| describe_trash(path, &error.to_string()))
     }
 }
 
@@ -173,6 +177,7 @@ pub fn apply(
                     destination: wire.destination.clone(),
                     status: "skipped".to_owned(),
                     error: None,
+                    cross_volume: matches!(step.strategy, Strategy::Move { cross_volume: true }),
                 });
             }
             break;
@@ -180,6 +185,7 @@ pub fn apply(
 
         let outcome = execute_step(step, trash);
         let wire = &plan.plan.steps[index];
+        let cross_volume = matches!(step.strategy, Strategy::Move { cross_volume: true });
         let result = match outcome {
             Ok(()) => {
                 completed += 1;
@@ -217,6 +223,7 @@ pub fn apply(
             destination: wire.destination.clone(),
             status: result.status.to_owned(),
             error: result.error.clone(),
+            cross_volume,
         });
         journal_outcomes.push(result);
     }
@@ -370,7 +377,12 @@ fn execute_step(step: &PlanStep, trash: &dyn TrashSink) -> Result<(), String> {
                     Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                         transfer_item(&step.source, &step.destination, trash)
                     }
-                    Err(error) => Err(describe_io("cannot move", &step.source, &error)),
+                    Err(error) => Err(describe_io_between(
+                        "cannot move",
+                        &step.source,
+                        &step.destination,
+                        &error,
+                    )),
                 }
             }
         }
@@ -379,8 +391,9 @@ fn execute_step(step: &PlanStep, trash: &dyn TrashSink) -> Result<(), String> {
             if case_only {
                 rename_through_temporary(&step.source, &step.destination)
             } else {
-                rename_with_retry(&step.source, &step.destination)
-                    .map_err(|error| describe_io("cannot rename", &step.source, &error))
+                rename_with_retry(&step.source, &step.destination).map_err(|error| {
+                    describe_io_between("cannot rename", &step.source, &step.destination, &error)
+                })
             }
         }
         Strategy::Mkdir => fs::create_dir(&step.destination)
@@ -734,15 +747,6 @@ fn rename_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
             Err(error)
         }
     }
-}
-
-#[cfg(windows)]
-fn is_windows_lock_error(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(32) | Some(33))
-}
-
-fn describe_io(action: &str, path: &Path, error: &io::Error) -> String {
-    format!("{action} {}: {error}", path.display())
 }
 
 #[cfg(test)]

@@ -5,12 +5,15 @@
 //! picker, root registry, scanning, icons, and the snapshot seam.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use foldgraph::core::inspect::NodeDetails;
 use foldgraph::core::journal::JournalEntry;
+use foldgraph::core::permissions::{self, PermissionHint};
 use foldgraph::core::plan::{ApplyResult, ImportItem, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
+use foldgraph::core::watch::{FsChanged, FsSink};
 use foldgraph::state::AppState;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -79,6 +82,39 @@ pub fn list_children(
     state: State<'_, AppState>,
 ) -> Result<DirListing, String> {
     state.list_children(&root_id, &dir)
+}
+
+/// Replace the watched directories for one root. Emits `fs-changed` after a
+/// 250 ms per-directory debounce; it never lists anything itself.
+#[tauri::command(async)]
+pub fn watch_dirs(
+    app: tauri::AppHandle,
+    root_id: String,
+    dirs: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let emitter = app.clone();
+    let sink: FsSink = Arc::new(move |event: FsChanged| {
+        if let Err(error) = emitter.emit("fs-changed", &event) {
+            eprintln!("foldgraph fs-changed: could not emit: {error}");
+        }
+    });
+    state.watch_dirs(&root_id, &dirs, sink).map(|_| ())
+}
+
+/// The macOS Files-and-Folders hint for a root, when it is in a TCC area.
+#[tauri::command]
+pub fn permission_hint(
+    root_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<PermissionHint>, String> {
+    state.permission_hint(&root_id)
+}
+
+/// Open System Settings → Privacy & Security → Files and Folders.
+#[tauri::command(async)]
+pub fn open_privacy_settings() -> Result<(), String> {
+    permissions::open_settings()
 }
 
 /// Return an icon as a PNG or SVG data URL.

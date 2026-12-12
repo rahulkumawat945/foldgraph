@@ -13,6 +13,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::errors::describe_io;
+
 /// A path problem that can be shown to the user as-is.
 #[derive(Debug)]
 pub enum PathSafetyError {
@@ -47,7 +49,7 @@ impl fmt::Display for PathSafetyError {
                 path.display()
             ),
             Self::Io { path, source } => {
-                write!(formatter, "cannot access {}: {source}", path.display())
+                formatter.write_str(&describe_io("cannot access", path, source))
             }
         }
     }
