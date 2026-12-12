@@ -195,6 +195,32 @@ export function baseName(path, separator) {
   return index === -1 ? trimmed : trimmed.slice(index + 1);
 }
 
+/** The separator style used by a path. */
+export function pathSeparator(path) {
+  return String(path ?? "").includes("\\") && !String(path ?? "").includes("/")
+    ? "\\"
+    : "/";
+}
+
+/** The parent folder of a path, or `null` for a bare name. */
+export function parentPath(path) {
+  const text = String(path ?? "");
+  const separator = pathSeparator(text);
+  const trimmed = text.replace(/[\\/]+$/, "");
+  const index = trimmed.lastIndexOf(separator);
+  if (index === -1) return null;
+  if (index === 0) return separator;
+  const head = trimmed.slice(0, index);
+  if (/^[A-Za-z]:$/.test(head)) return `${head}${separator}`;
+  return head;
+}
+
+/** Join a folder and a leaf name using the folder's separator. */
+export function joinPath(dir, name) {
+  const separator = pathSeparator(dir);
+  return String(dir).replace(/[\\/]+$/, "") + separator + String(name);
+}
+
 /**
  * Map a command error string to a short human message and a category.
  * @param {unknown} error

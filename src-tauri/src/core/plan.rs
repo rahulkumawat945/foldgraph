@@ -658,7 +658,9 @@ pub fn plan_import_with(
             source,
             destination,
             strategy: match mode {
-                ImportMode::Move => Strategy::Move { cross_volume: false },
+                ImportMode::Move => Strategy::Move {
+                    cross_volume: false,
+                },
                 ImportMode::Copy => Strategy::Copy,
             },
             conflict: None,
@@ -751,11 +753,7 @@ pub fn plan_import_with(
 }
 
 /// The first free `name 2.ext` / `name 2` in `dir`, case-insensitively.
-pub fn next_available_name(
-    root: &RootDir,
-    dir_raw: &str,
-    name: &str,
-) -> Result<String, PlanError> {
+pub fn next_available_name(root: &RootDir, dir_raw: &str, name: &str) -> Result<String, PlanError> {
     let dir = existing_directory(root, dir_raw)?;
     let used = directory_names(&dir)?;
     Ok(first_available_name(name, &used))
