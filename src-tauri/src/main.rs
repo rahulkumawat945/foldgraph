@@ -184,6 +184,8 @@ fn main() {
             commands::apply_plan,
             commands::undo,
             commands::journal_tail,
+            commands::root_settings,
+            commands::set_root_automation,
             commands::stop_plan,
         ])
         .run(tauri::generate_context!())

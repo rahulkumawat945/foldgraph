@@ -120,6 +120,11 @@ pub struct PlannedStep {
     pub destination: String,
     pub conflict: Option<Conflict>,
     pub warning: Option<String>,
+    /// Size of the source when it is a regular file; `None` for folders,
+    /// links, and operations without a source. Lets the Plan Sheet and an
+    /// adapter show bytes without a second read path.
+    #[serde(default)]
+    pub source_bytes: Option<u64>,
     /// True when the source was recorded from an OS drop and may live outside
     /// the open root. Apply/undo validate it without root containment.
     #[serde(default)]
@@ -488,6 +493,7 @@ pub fn plan_ops_with(
             destination: display(&step.destination),
             conflict: step.conflict,
             warning: step.warning.clone(),
+            source_bytes: source_bytes(&step.source),
             external_source: step.external,
             external_index: step.external_index,
         })
@@ -730,6 +736,7 @@ pub fn plan_import_with(
             destination: display(&step.destination),
             conflict: step.conflict,
             warning: step.warning.clone(),
+            source_bytes: source_bytes(&step.source),
             external_source: true,
             external_index: step.external_index,
         })
@@ -827,6 +834,13 @@ fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// Bytes involved in a step, for a regular-file source only. Folders, links,
+/// `mkdir`, and missing paths report no size.
+fn source_bytes(source: &Path) -> Option<u64> {
+    let metadata = fs::symlink_metadata(source).ok()?;
+    metadata.file_type().is_file().then_some(metadata.len())
 }
 
 /// Resolve one operation into an internal step.

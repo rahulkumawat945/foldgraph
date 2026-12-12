@@ -14,6 +14,7 @@ pub mod path_safety;
 pub mod plan;
 pub mod roots;
 pub mod scan;
+pub mod settings;
 pub mod undo;
 
 /// Display name of the application.
