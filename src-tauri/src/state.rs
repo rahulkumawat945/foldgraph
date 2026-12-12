@@ -1,27 +1,123 @@
 //! Application state and the testable service layer behind the commands.
 //!
 //! The Tauri command functions in `commands.rs` are thin wrappers around these
-//! methods so the same open/list/snapshot path can be exercised without a
-//! window. Nothing here imports `tauri`.
+//! methods so the same open/scan/plan/apply/undo path can be exercised without
+//! a window. Nothing here imports `tauri`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::core::apply::{self, ApplyError, Approval, OpProgress, SystemTrash};
 use crate::core::icons::{self, IconCache, IconKey};
 use crate::core::inspect::{self, NodeDetails};
+use crate::core::journal::{Journal, JournalEntry};
 use crate::core::path_safety::{self, RootDir};
+use crate::core::plan::{
+    self, ApplyResult, Operation, OperationPlan, StoredPlan, SystemVolumeProbe,
+};
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
+use crate::core::undo::{self, UndoRecord};
+
+/// Maximum number of unconsumed plans kept in memory.
+pub const MAX_PLANS: usize = 20;
+
+/// Maximum number of undo batches kept in memory.
+pub const MAX_UNDO_RECORDS: usize = 20;
+
+/// Plans in planning order, oldest first.
+#[derive(Default)]
+struct PlanStore {
+    entries: HashMap<String, StoredPlan>,
+    order: VecDeque<String>,
+}
+
+impl PlanStore {
+    fn insert(&mut self, plan: StoredPlan, now: i64) {
+        self.purge(now);
+        self.order.push_back(plan.plan.plan_id.clone());
+        self.entries.insert(plan.plan.plan_id.clone(), plan);
+        self.trim();
+    }
+
+    /// Put a plan back after a rejected apply; no expiry purge here.
+    fn put_back(&mut self, plan: StoredPlan) {
+        self.order.push_back(plan.plan.plan_id.clone());
+        self.entries.insert(plan.plan.plan_id.clone(), plan);
+        self.trim();
+    }
+
+    fn take(&mut self, plan_id: &str) -> Option<StoredPlan> {
+        self.order.retain(|id| id != plan_id);
+        self.entries.remove(plan_id)
+    }
+
+    fn purge(&mut self, now: i64) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, plan)| plan.is_expired(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.entries.remove(&id);
+        }
+        self.order.retain(|id| self.entries.contains_key(id));
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > MAX_PLANS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// Undo batches in creation order, oldest first.
+#[derive(Default)]
+struct UndoStore {
+    entries: HashMap<String, UndoRecord>,
+    order: VecDeque<String>,
+}
+
+impl UndoStore {
+    fn insert(&mut self, record: UndoRecord) {
+        if self.entries.contains_key(&record.token) {
+            return;
+        }
+        self.order.push_back(record.token.clone());
+        self.entries.insert(record.token.clone(), record);
+        while self.entries.len() > MAX_UNDO_RECORDS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, token: &str) -> Option<UndoRecord> {
+        self.order.retain(|id| id != token);
+        self.entries.remove(token)
+    }
+}
 
 /// Shared state for FoldGraph commands.
 ///
 /// The registry mutex is held only while roots and recents are updated. Icon
-/// extraction and the native folder picker run outside every lock.
+/// extraction, planning, applying, and undo run outside every lock.
 pub struct AppState {
     roots: Mutex<RootRegistry>,
     icons: Mutex<IconCache>,
+    plans: Mutex<PlanStore>,
+    undo_records: Mutex<UndoStore>,
+    journal: Mutex<Journal>,
+    automation: Mutex<HashSet<String>>,
+    stops: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -32,6 +128,11 @@ impl AppState {
         Self {
             roots: Mutex::new(RootRegistry::load(&app_data_dir)),
             icons: Mutex::new(IconCache::new(icons::ICON_CACHE_CAPACITY)),
+            plans: Mutex::new(PlanStore::default()),
+            undo_records: Mutex::new(UndoStore::default()),
+            journal: Mutex::new(Journal::new(app_data_dir)),
+            automation: Mutex::new(HashSet::new()),
+            stops: Mutex::new(HashSet::new()),
         }
     }
 
@@ -166,6 +267,191 @@ impl AppState {
             .map_err(|error| Self::command_error("snapshot", error))
     }
 
+    /// Validate operations and store the resulting plan.
+    pub fn plan_ops(&self, root_id: &str, ops: Vec<Operation>) -> Result<OperationPlan, String> {
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("plan_ops", error))?;
+        let now = chrono::Utc::now().timestamp();
+
+        let stored = plan::plan_ops(&root, root_id, ops, now, &SystemVolumeProbe)
+            .map_err(|error| Self::command_error("plan_ops", error))?;
+        let public = stored.plan.clone();
+        self.plans().insert(stored, now);
+        Ok(public)
+    }
+
+    /// Apply a stored plan. Progress is reported after every attempted step.
+    pub fn apply_plan<F>(
+        &self,
+        root_id: &str,
+        plan_id: &str,
+        approval: &str,
+        actor: &str,
+        mut progress: F,
+    ) -> Result<ApplyResult, String>
+    where
+        F: FnMut(OpProgress),
+    {
+        let approval =
+            Approval::parse(approval).map_err(|error| Self::command_error("apply_plan", error))?;
+        if approval == Approval::Automation && !self.automation_enabled(root_id) {
+            return Err(Self::command_error(
+                "apply_plan",
+                ApplyError::AutomationDisabled,
+            ));
+        }
+
+        let stored = self
+            .plans()
+            .take(plan_id)
+            .ok_or_else(|| Self::command_error("apply_plan", format!("unknown plan: {plan_id}")))?;
+        if stored.plan.root_id != root_id {
+            self.plans().put_back(stored);
+            return Err(Self::command_error(
+                "apply_plan",
+                format!("plan {plan_id} belongs to another root"),
+            ));
+        }
+
+        let root_path = match self.root_path(root_id) {
+            Ok(path) => path,
+            Err(error) => {
+                self.plans().put_back(stored);
+                return Err(error);
+            }
+        };
+        let root = match RootDir::new(&root_path) {
+            Ok(root) => root,
+            Err(error) => {
+                self.plans().put_back(stored);
+                return Err(Self::command_error("apply_plan", error));
+            }
+        };
+        let now = chrono::Utc::now().timestamp();
+        let automation_enabled = self.automation_enabled(root_id);
+        let trash = SystemTrash;
+        let should_stop = || self.stop_requested(plan_id);
+
+        let outcome = apply::apply(
+            &root,
+            &stored,
+            actor,
+            approval,
+            automation_enabled,
+            now,
+            &trash,
+            &mut progress,
+            &should_stop,
+        );
+
+        self.stops().remove(plan_id);
+
+        match outcome {
+            Ok(outcome) => {
+                if let Some(record) = outcome.undo {
+                    self.undo_records().insert(record);
+                }
+                if let Err(error) = self.journal().append_batch(&outcome.journal) {
+                    eprintln!("foldgraph apply_plan: could not write journal: {error}");
+                }
+                Ok(outcome.result)
+            }
+            Err(error) => {
+                self.plans().put_back(stored);
+                Err(Self::command_error("apply_plan", error))
+            }
+        }
+    }
+
+    /// Reverse a batch. The token stays valid only while some steps remain.
+    pub fn undo(&self, root_id: &str, token: &str) -> Result<(), String> {
+        let record = self
+            .undo_records()
+            .remove(token)
+            .ok_or_else(|| Self::command_error("undo", "unknown or already used undo token"))?;
+
+        if record.root_id != root_id {
+            self.undo_records().insert(record);
+            return Err(Self::command_error(
+                "undo",
+                "the undo token belongs to another root",
+            ));
+        }
+
+        let root_path = match self.root_path(root_id) {
+            Ok(path) => path,
+            Err(error) => {
+                self.undo_records().insert(record);
+                return Err(error);
+            }
+        };
+        let root = match RootDir::new(&root_path) {
+            Ok(root) => root,
+            Err(error) => {
+                self.undo_records().insert(record);
+                return Err(Self::command_error("undo", error));
+            }
+        };
+        let trash = SystemTrash;
+        let run = undo::undo(&root, &record, &trash);
+
+        if run.is_success() {
+            return Ok(());
+        }
+
+        let summary = run
+            .failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.path, failure.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !run.remaining.is_empty() {
+            self.undo_records().insert(UndoRecord {
+                token: record.token.clone(),
+                root_id: record.root_id.clone(),
+                root_path: record.root_path.clone(),
+                created_at: record.created_at,
+                steps: run.remaining,
+            });
+        }
+        Err(Self::command_error(
+            "undo",
+            format!(
+                "{} step(s) could not be undone: {summary}",
+                run.failures.len()
+            ),
+        ))
+    }
+
+    /// Newest-first journal entries.
+    pub fn journal_tail(&self, limit: usize) -> Vec<JournalEntry> {
+        self.journal().tail(limit)
+    }
+
+    /// Ask the running apply for a plan to stop after the current step.
+    pub fn stop_plan(&self, plan_id: &str) {
+        self.stops().insert(plan_id.to_owned());
+    }
+
+    /// Enable or disable automation approval for one root. Default is off.
+    pub fn set_automation(&self, root_id: &str, enabled: bool) {
+        let mut automation = self.automation();
+        if enabled {
+            automation.insert(root_id.to_owned());
+        } else {
+            automation.remove(root_id);
+        }
+    }
+
+    pub fn automation_enabled(&self, root_id: &str) -> bool {
+        self.automation().contains(root_id)
+    }
+
+    fn stop_requested(&self, plan_id: &str) -> bool {
+        self.stops().contains(plan_id)
+    }
+
     fn root_path(&self, root_id: &str) -> Result<PathBuf, String> {
         self.roots()
             .path(root_id)
@@ -185,6 +471,36 @@ impl AppState {
 
     fn icons(&self) -> MutexGuard<'_, IconCache> {
         self.icons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn plans(&self) -> MutexGuard<'_, PlanStore> {
+        self.plans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn undo_records(&self) -> MutexGuard<'_, UndoStore> {
+        self.undo_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn journal(&self) -> MutexGuard<'_, Journal> {
+        self.journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn automation(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.automation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn stops(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

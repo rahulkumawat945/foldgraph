@@ -15,3 +15,6 @@ serde_json = "1"
 rfd = "0.18.0"
 file_icon_provider = "1.0.3"
 opener = { version = "0.9", features = ["reveal"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+trash = "5"

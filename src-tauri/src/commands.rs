@@ -7,11 +7,13 @@
 use std::path::Path;
 
 use foldgraph::core::inspect::NodeDetails;
+use foldgraph::core::journal::JournalEntry;
+use foldgraph::core::plan::{ApplyResult, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
 use foldgraph::state::AppState;
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 
 /// Application identity returned to the renderer.
 #[derive(Debug, Serialize)]
@@ -119,4 +121,59 @@ pub fn snapshot(
     state: State<'_, AppState>,
 ) -> Result<GraphSnapshot, String> {
     state.snapshot(&root_id, depth)
+}
+
+/// Validate operations and return a plan with conflicts and warnings.
+#[tauri::command]
+pub fn plan_ops(
+    root_id: String,
+    ops: Vec<Operation>,
+    state: State<'_, AppState>,
+) -> Result<OperationPlan, String> {
+    state.plan_ops(&root_id, ops)
+}
+
+/// Apply a stored plan. Emits `op-progress` after each attempted step.
+#[tauri::command]
+pub async fn apply_plan(
+    app: tauri::AppHandle,
+    root_id: String,
+    plan_id: String,
+    approval: String,
+) -> Result<ApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let emitter = app.clone();
+        state.apply_plan(&root_id, &plan_id, &approval, &approval, move |progress| {
+            if let Err(error) = emitter.emit("op-progress", &progress) {
+                eprintln!("foldgraph op-progress: could not emit: {error}");
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("apply_plan: worker failed: {error}"))?
+}
+
+/// Reverse a completed batch.
+#[tauri::command]
+pub async fn undo(app: tauri::AppHandle, root_id: String, token: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.undo(&root_id, &token)
+    })
+    .await
+    .map_err(|error| format!("undo: worker failed: {error}"))?
+}
+
+/// Newest-first journal entries, capped at 500.
+#[tauri::command]
+pub fn journal_tail(limit: usize, state: State<'_, AppState>) -> Result<Vec<JournalEntry>, String> {
+    Ok(state.journal_tail(limit))
+}
+
+/// Ask a running batch to stop after the current step.
+#[tauri::command]
+pub fn stop_plan(plan_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.stop_plan(&plan_id);
+    Ok(())
 }

@@ -27,6 +27,11 @@ fn main() {
             commands::reveal,
             commands::open_path,
             commands::snapshot,
+            commands::plan_ops,
+            commands::apply_plan,
+            commands::undo,
+            commands::journal_tail,
+            commands::stop_plan,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the FoldGraph application");

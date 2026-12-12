@@ -143,6 +143,44 @@ impl RootDir {
         Ok(leaf)
     }
 
+    /// Resolve a mutation target whose leaf is about to be created, moved, or
+    /// removed.
+    ///
+    /// The parent is canonicalized (resolving symlinks and `..`), but the leaf
+    /// is appended verbatim and never followed. Mutation commands use this so
+    /// a symlink leaf is moved or trashed as a link instead of as its target.
+    /// The root itself is never a valid mutation target.
+    pub fn resolve_mutation_leaf(&self, candidate: &Path) -> Result<PathBuf, PathSafetyError> {
+        let absolute = self.absolute_of(candidate);
+
+        if absolute == self.canonical {
+            return Err(PathSafetyError::IsRoot(self.canonical.clone()));
+        }
+
+        let Some(name) = absolute.file_name() else {
+            return Err(PathSafetyError::NotFound(absolute));
+        };
+        let Some(parent) = absolute.parent() else {
+            return Err(PathSafetyError::NotFound(absolute));
+        };
+
+        let canonical_parent =
+            fs::canonicalize(parent).map_err(|source| io_error(parent.to_path_buf(), source))?;
+        let resolved = canonical_parent.join(name);
+
+        if resolved == self.canonical {
+            return Err(PathSafetyError::IsRoot(self.canonical.clone()));
+        }
+        if !resolved.starts_with(&self.canonical) {
+            return Err(PathSafetyError::OutsideRoot {
+                path: resolved,
+                root: self.canonical.clone(),
+            });
+        }
+
+        Ok(resolved)
+    }
+
     fn absolute_of(&self, candidate: &Path) -> PathBuf {
         if candidate.as_os_str().is_empty() {
             self.canonical.clone()
@@ -414,6 +452,51 @@ mod tests {
             root.resolve_leaf(Path::new("../outside")),
             Err(PathSafetyError::OutsideRoot { .. })
         ));
+    }
+
+    #[test]
+    fn resolve_mutation_leaf_allows_missing_children_but_refuses_the_root() {
+        let temp = TempDir::new("leaf");
+        temp.dir("nested");
+        let root = RootDir::new(&temp.path).expect("root");
+
+        assert_eq!(
+            root.resolve_mutation_leaf(Path::new("nested/new.txt"))
+                .expect("missing leaf"),
+            temp.path.join("nested/new.txt")
+        );
+        assert!(matches!(
+            root.resolve_mutation_leaf(Path::new(".")),
+            Err(PathSafetyError::IsRoot(_))
+        ));
+        assert!(matches!(
+            root.resolve_mutation_leaf(&temp.path),
+            Err(PathSafetyError::IsRoot(_))
+        ));
+        assert!(matches!(
+            root.resolve_mutation_leaf(Path::new("../outside.txt")),
+            Err(PathSafetyError::OutsideRoot { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_mutation_leaf_keeps_a_symlink_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("leaf-link");
+        temp.dir("target");
+        symlink(temp.path().join("target"), temp.path().join("link")).expect("link");
+        let root = RootDir::new(&temp.path).expect("root");
+
+        let resolved = root
+            .resolve_mutation_leaf(Path::new("link"))
+            .expect("link leaf");
+        assert_eq!(resolved, temp.path.join("link"));
+        assert_ne!(
+            resolved,
+            fs::canonicalize(temp.path().join("target")).expect("target")
+        );
     }
 
     #[test]

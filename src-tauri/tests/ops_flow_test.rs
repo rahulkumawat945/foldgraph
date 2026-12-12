@@ -1,0 +1,168 @@
+//! End-to-end acceptance flow through `AppState`: plan, conflict, apply,
+//! journal, and a 50-item undo.
+
+mod fixtures;
+
+use std::fs;
+use std::path::Path;
+
+use fixtures::TestDir;
+use foldgraph::core::plan::{Conflict, Operation};
+use foldgraph::state::AppState;
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn plan_shows_conflicts_and_apply_is_rejected_without_mutation() {
+    let tree = TestDir::new("flow-conflict");
+    tree.file("report.txt", b"new");
+    tree.dir("archive");
+    tree.file("archive/report.txt", b"old");
+
+    let data = TestDir::new("flow-conflict-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+
+    let plan = state
+        .plan_ops(
+            &info.root_id,
+            vec![Operation::Move {
+                source: text(&tree.path().join("report.txt")),
+                destination_dir: text(&tree.path().join("archive")),
+            }],
+        )
+        .expect("plan");
+
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].conflict, Some(Conflict::Exists));
+
+    let error = state
+        .apply_plan(&info.root_id, &plan.plan_id, "user", "user", |_| {})
+        .expect_err("apply must reject an unresolved conflict");
+    assert!(error.contains("unresolved conflicts"), "error: {error}");
+
+    assert_eq!(
+        fs::read(tree.path().join("report.txt")).expect("source intact"),
+        b"new"
+    );
+    assert_eq!(
+        fs::read(tree.path().join("archive/report.txt")).expect("destination intact"),
+        b"old"
+    );
+    assert!(
+        state.journal_tail(10).is_empty(),
+        "a rejected plan writes no journal"
+    );
+}
+
+#[test]
+fn applies_and_undoes_a_fifty_item_batch_through_app_state() {
+    let tree = TestDir::new("flow-fifty");
+    tree.dir("batch");
+    tree.dir("dest");
+    for index in 0..50 {
+        tree.file(&format!("batch/file-{index:02}.txt"), b"x");
+    }
+
+    let data = TestDir::new("flow-fifty-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+
+    let ops: Vec<Operation> = (0..50)
+        .map(|index| Operation::Move {
+            source: text(&tree.path().join(format!("batch/file-{index:02}.txt"))),
+            destination_dir: text(&tree.path().join("dest")),
+        })
+        .collect();
+
+    let plan = state.plan_ops(&info.root_id, ops).expect("plan");
+    assert_eq!(plan.steps.len(), 50);
+
+    let mut statuses = Vec::new();
+    let result = state
+        .apply_plan(&info.root_id, &plan.plan_id, "user", "user", |progress| {
+            statuses.push(progress.status);
+        })
+        .expect("apply");
+
+    assert_eq!(result.completed, 50);
+    assert_eq!(result.failed, 0);
+    assert_eq!(result.errors.len(), 0);
+    assert_eq!(statuses.len(), 50);
+    assert!(statuses.iter().all(|status| status == "completed"));
+    let token = result.undo_token.clone().expect("undo token");
+
+    assert_eq!(
+        fs::read_dir(tree.path().join("dest"))
+            .expect("dest")
+            .count(),
+        50
+    );
+    assert_eq!(
+        fs::read_dir(tree.path().join("batch"))
+            .expect("batch")
+            .count(),
+        0
+    );
+
+    let journal_file = data.path().join("journal.jsonl");
+    let journal_lines = fs::read_to_string(&journal_file)
+        .expect("journal file")
+        .lines()
+        .count();
+    assert_eq!(journal_lines, 50);
+    let tail = state.journal_tail(500);
+    assert_eq!(tail.len(), 50);
+    assert!(tail
+        .iter()
+        .all(|entry| entry.undo_token.as_deref() == Some(&token)));
+
+    state.undo(&info.root_id, &token).expect("undo the batch");
+    assert_eq!(
+        fs::read_dir(tree.path().join("batch"))
+            .expect("batch")
+            .count(),
+        50,
+        "all files restored"
+    );
+    assert_eq!(
+        fs::read_dir(tree.path().join("dest"))
+            .expect("dest")
+            .count(),
+        0
+    );
+
+    let error = state
+        .undo(&info.root_id, &token)
+        .expect_err("the token is consumed");
+    assert!(
+        error.contains("unknown or already used"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn unknown_plans_and_tokens_fail_with_readable_errors() {
+    let tree = TestDir::new("flow-unknown");
+    tree.file("a.txt", b"a");
+    let data = TestDir::new("flow-unknown-data");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+
+    let error = state
+        .apply_plan(&info.root_id, "missing-plan", "user", "user", |_| {})
+        .expect_err("unknown plan");
+    assert!(error.contains("unknown plan"), "error: {error}");
+
+    let error = state
+        .undo(&info.root_id, "missing-token")
+        .expect_err("unknown token");
+    assert!(error.contains("unknown or already used"), "error: {error}");
+
+    let error = state
+        .apply_plan(&info.root_id, "missing-plan", "robot", "robot", |_| {})
+        .expect_err("unknown approval");
+    assert!(error.contains("unknown approval"), "error: {error}");
+}
