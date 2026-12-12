@@ -31,11 +31,17 @@ pub enum Operation {
     Move {
         source: String,
         destination_dir: String,
+        /// Optional destination leaf name; defaults to the source name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_name: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Copy {
         source: String,
         destination_dir: String,
+        /// Optional destination leaf name; defaults to the source name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination_name: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Rename { path: String, new_name: String },
@@ -114,6 +120,13 @@ pub struct PlannedStep {
     pub destination: String,
     pub conflict: Option<Conflict>,
     pub warning: Option<String>,
+    /// True when the source was recorded from an OS drop and may live outside
+    /// the open root. Apply/undo validate it without root containment.
+    #[serde(default)]
+    pub external_source: bool,
+    /// Index into the recorded drop batch for an external step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_index: Option<u32>,
 }
 
 /// The plan returned by `plan_ops`.
@@ -223,6 +236,11 @@ pub struct PlanStep {
     pub strategy: Strategy,
     pub conflict: Option<Conflict>,
     pub warning: Option<String>,
+    /// External steps were planned from an OS drop batch; their source may be
+    /// outside the root and is validated by canonical parent + leaf.
+    pub external: bool,
+    /// Recorded drop-batch index for an external step.
+    pub external_index: Option<u32>,
 }
 
 impl PlanStep {
@@ -470,6 +488,8 @@ pub fn plan_ops_with(
             destination: display(&step.destination),
             conflict: step.conflict,
             warning: step.warning.clone(),
+            external_source: step.external,
+            external_index: step.external_index,
         })
         .collect();
 
@@ -490,6 +510,296 @@ pub fn plan_ops_with(
     })
 }
 
+/// Resolve the destination leaf name for a move/copy.
+fn destination_leaf(destination_name: Option<&str>, source: &Path) -> Result<String, PlanError> {
+    match destination_name {
+        Some(name) if !name.is_empty() => Ok(name.to_owned()),
+        _ => source_name(source),
+    }
+}
+
+/// How an OS drop batch is transferred into the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Move,
+    Copy,
+}
+
+impl ImportMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "move" => Ok(Self::Move),
+            "copy" => Ok(Self::Copy),
+            other => Err(format!(
+                "unknown import mode `{other}`; expected `move` or `copy`"
+            )),
+        }
+    }
+}
+
+/// One item from a recorded OS drop batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportItem {
+    /// Index into the recorded batch. The renderer can never name a path.
+    pub index: u32,
+    /// Keep Both sends the conflict-resolved leaf name here.
+    #[serde(default)]
+    pub destination_name: Option<String>,
+}
+
+/// Plan moving or copying an OS drop batch into a directory inside `root`.
+///
+/// Only indices present in the recorded batch are accepted; the recorded
+/// absolute paths are used verbatim. Duplicate indices and items already in
+/// the destination are skipped with a warning.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_import(
+    root: &RootDir,
+    root_id: &str,
+    drop_paths: &[PathBuf],
+    destination_dir: &str,
+    mode: ImportMode,
+    items: Vec<ImportItem>,
+    now: i64,
+    probe: &dyn VolumeProbe,
+) -> Result<StoredPlan, PlanError> {
+    plan_import_with(
+        root,
+        root_id,
+        drop_paths,
+        destination_dir,
+        mode,
+        items,
+        now,
+        probe,
+        Platform::current(),
+    )
+}
+
+/// Like [`plan_import`], with an explicit platform so rules stay testable.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_import_with(
+    root: &RootDir,
+    root_id: &str,
+    drop_paths: &[PathBuf],
+    destination_dir: &str,
+    mode: ImportMode,
+    items: Vec<ImportItem>,
+    now: i64,
+    probe: &dyn VolumeProbe,
+    platform: Platform,
+) -> Result<StoredPlan, PlanError> {
+    if items.is_empty() {
+        return Err(PlanError::Empty);
+    }
+
+    let destination_dir = existing_directory(root, destination_dir)?;
+    let mut steps = Vec::with_capacity(items.len());
+    let mut warnings = Vec::new();
+    let mut seen_sources: HashSet<PathBuf> = HashSet::new();
+    let mut seen_destinations: HashSet<PathBuf> = HashSet::new();
+
+    for item in items {
+        let recorded = drop_paths.get(item.index as usize).ok_or_else(|| {
+            PlanError::InvalidOperation(format!(
+                "drop index {} is outside the recorded batch",
+                item.index
+            ))
+        })?;
+        let source = super::path_safety::resolve_external_leaf(recorded)?;
+        match fs::symlink_metadata(&source) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                warnings.push(format!("dropped item disappeared: {}", source.display()));
+                continue;
+            }
+            Err(error) => {
+                return Err(PlanError::Io {
+                    path: source,
+                    source: error,
+                })
+            }
+        }
+
+        if mode == ImportMode::Move && source.parent() == Some(destination_dir.as_path()) {
+            warnings.push(format!("already in this folder: {}", source.display()));
+            continue;
+        }
+
+        if !seen_sources.insert(source.clone()) {
+            warnings.push(format!("duplicate drop ignored: {}", source.display()));
+            continue;
+        }
+
+        let name = destination_leaf(item.destination_name.as_deref(), &source)?;
+        let destination = destination_dir.join(&name);
+        if !seen_destinations.insert(destination.clone()) {
+            warnings.push(format!(
+                "another dropped item already targets {}",
+                destination.display()
+            ));
+            continue;
+        }
+
+        let mut step = PlanStep {
+            operation: match mode {
+                ImportMode::Move => Operation::Move {
+                    source: display(&source),
+                    destination_dir: display(&destination_dir),
+                    destination_name: item.destination_name.clone(),
+                },
+                ImportMode::Copy => Operation::Copy {
+                    source: display(&source),
+                    destination_dir: display(&destination_dir),
+                    destination_name: item.destination_name.clone(),
+                },
+            },
+            source,
+            destination,
+            strategy: match mode {
+                ImportMode::Move => Strategy::Move { cross_volume: false },
+                ImportMode::Copy => Strategy::Copy,
+            },
+            conflict: None,
+            warning: None,
+            external: true,
+            external_index: Some(item.index),
+        };
+
+        let check = names::validate_name(&name, platform);
+        apply_name_check(&mut step, check);
+        if !step.is_blocked() {
+            if let Some(conflict) = destination_conflict(&step)? {
+                step.conflict = merge_conflict(step.conflict, conflict);
+            }
+        }
+
+        if matches!(step.strategy, Strategy::Move { .. })
+            && is_real_directory(&step.source)
+            && step.destination.starts_with(&step.source)
+        {
+            return Err(PlanError::FolderIntoItself {
+                source: step.source.clone(),
+                destination: step.destination.clone(),
+            });
+        }
+
+        if mode == ImportMode::Move && !step.is_blocked() {
+            let cross_volume = probe.is_cross_volume(&step.source, &destination_dir);
+            if cross_volume {
+                step.strategy = Strategy::Move { cross_volume: true };
+                step.conflict = merge_conflict(step.conflict, Conflict::CrossVolume);
+                step.warning = Some(
+                    "moves across volumes by copying, verifying, then trashing the source"
+                        .to_owned(),
+                );
+            }
+        }
+
+        steps.push(step);
+    }
+
+    if steps.is_empty() {
+        return Err(PlanError::Empty);
+    }
+
+    let mut affected: Vec<PathBuf> = steps
+        .iter()
+        .flat_map(|step| step.affected_dirs())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    affected.sort();
+
+    let mut fingerprints = Vec::with_capacity(affected.len());
+    for dir in affected {
+        fingerprints.push(fingerprint(&dir).map_err(|source| PlanError::Io {
+            path: dir.clone(),
+            source,
+        })?);
+    }
+
+    let planned_steps = steps
+        .iter()
+        .map(|step| PlannedStep {
+            operation: step.operation.clone(),
+            source: display(&step.source),
+            destination: display(&step.destination),
+            conflict: step.conflict,
+            warning: step.warning.clone(),
+            external_source: true,
+            external_index: step.external_index,
+        })
+        .collect();
+
+    let plan = OperationPlan {
+        plan_id: Uuid::new_v4().to_string(),
+        root_id: root_id.to_owned(),
+        steps: planned_steps,
+        warnings,
+        created_at: now,
+        expires_at: now.saturating_add(PLAN_TTL_SECONDS),
+    };
+
+    Ok(StoredPlan {
+        plan,
+        root_path: root.canonical().to_path_buf(),
+        steps,
+        fingerprints,
+    })
+}
+
+/// The first free `name 2.ext` / `name 2` in `dir`, case-insensitively.
+pub fn next_available_name(
+    root: &RootDir,
+    dir_raw: &str,
+    name: &str,
+) -> Result<String, PlanError> {
+    let dir = existing_directory(root, dir_raw)?;
+    let used = directory_names(&dir)?;
+    Ok(first_available_name(name, &used))
+}
+
+/// Pure helper behind [`next_available_name`].
+pub fn first_available_name(name: &str, used: &HashSet<String>) -> String {
+    if !used.contains(&name.to_lowercase()) {
+        return name.to_owned();
+    }
+
+    let (stem, extension) = split_extension(name);
+    for counter in 2..10_000_u32 {
+        let candidate = format!("{stem} {counter}{extension}");
+        if !used.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{stem} {}{extension}", Uuid::new_v4().simple())
+}
+
+/// Split a name into the part before the extension, keeping dotfiles whole.
+fn split_extension(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(index) if index > 0 => (name[..index].to_owned(), name[index..].to_owned()),
+        _ => (name.to_owned(), String::new()),
+    }
+}
+
+fn directory_names(dir: &Path) -> Result<HashSet<String>, PlanError> {
+    let mut names = HashSet::new();
+    for entry in fs::read_dir(dir).map_err(|source| PlanError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| PlanError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        names.insert(entry.file_name().to_string_lossy().to_lowercase());
+    }
+    Ok(names)
+}
+
 impl PlanStep {
     fn display_path(&self) -> String {
         if !self.source.as_os_str().is_empty() {
@@ -501,7 +811,7 @@ impl PlanStep {
 
     fn affected_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::with_capacity(2);
-        if !self.source.as_os_str().is_empty() {
+        if !self.source.as_os_str().is_empty() && !self.external {
             if let Some(parent) = self.source.parent() {
                 dirs.push(parent.to_path_buf());
             }
@@ -532,15 +842,17 @@ fn normalize(
         Operation::Move {
             source,
             destination_dir,
+            destination_name,
         } => {
             let source = existing_source(root, &source)?;
             let destination_dir = existing_directory(root, &destination_dir)?;
-            let name = source_name(&source)?;
+            let name = destination_leaf(destination_name.as_deref(), &source)?;
             let destination = destination_dir.join(&name);
             let mut step = PlanStep {
                 operation: Operation::Move {
                     source: display(&source),
                     destination_dir: display(&destination_dir),
+                    destination_name: destination_name.clone(),
                 },
                 source,
                 destination,
@@ -549,6 +861,8 @@ fn normalize(
                 },
                 conflict: None,
                 warning: None,
+                external: false,
+                external_index: None,
             };
             let check = names::validate_name(&name, platform);
             apply_name_check(&mut step, check);
@@ -572,21 +886,25 @@ fn normalize(
         Operation::Copy {
             source,
             destination_dir,
+            destination_name,
         } => {
             let source = existing_source(root, &source)?;
             let destination_dir = existing_directory(root, &destination_dir)?;
-            let name = source_name(&source)?;
+            let name = destination_leaf(destination_name.as_deref(), &source)?;
             let destination = destination_dir.join(&name);
             let mut step = PlanStep {
                 operation: Operation::Copy {
                     source: display(&source),
                     destination_dir: display(&destination_dir),
+                    destination_name: destination_name.clone(),
                 },
                 source,
                 destination,
                 strategy: Strategy::Copy,
                 conflict: None,
                 warning: None,
+                external: false,
+                external_index: None,
             };
             let check = names::validate_name(&name, platform);
             apply_name_check(&mut step, check);
@@ -620,6 +938,8 @@ fn normalize(
                 strategy: Strategy::Rename { case_only: false },
                 conflict: None,
                 warning: None,
+                external: false,
+                external_index: None,
             };
 
             let check = names::validate_name(&new_name, platform);
@@ -667,6 +987,8 @@ fn normalize(
                 strategy: Strategy::Mkdir,
                 conflict: None,
                 warning: None,
+                external: false,
+                external_index: None,
             };
             let check = names::validate_name(&name, platform);
             apply_name_check(&mut step, check);
@@ -689,6 +1011,8 @@ fn normalize(
                 strategy: Strategy::Trash,
                 conflict: None,
                 warning: None,
+                external: false,
+                external_index: None,
             })
         }
     }

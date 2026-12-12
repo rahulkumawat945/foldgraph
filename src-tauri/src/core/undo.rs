@@ -82,6 +82,8 @@ pub struct UndoStep {
     pub destination: PathBuf,
     pub strategy: Strategy,
     pub identity: Option<FileIdentity>,
+    /// Source came from a recorded OS drop batch and may be outside the root.
+    pub external: bool,
 }
 
 /// One batch's undo record.
@@ -177,9 +179,13 @@ fn reverse_step(root: &RootDir, step: &UndoStep, trash: &dyn TrashSink) -> Resul
         }
     }
     if !step.source.as_os_str().is_empty() {
-        let resolved = root
-            .resolve_mutation_leaf(&step.source)
-            .map_err(|error| error.to_string())?;
+        let resolved = if step.external {
+            super::path_safety::resolve_external_leaf(&step.source)
+                .map_err(|error| error.to_string())?
+        } else {
+            root.resolve_mutation_leaf(&step.source)
+                .map_err(|error| error.to_string())?
+        };
         if resolved != step.source {
             return Err(format!(
                 "{} now resolves elsewhere; not undoing",

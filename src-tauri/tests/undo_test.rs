@@ -64,10 +64,12 @@ fn reverses_moves_copies_renames_and_mkdirs() {
             Operation::Move {
                 source: text(&tree.path().join("move.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
             Operation::Copy {
                 source: text(&tree.path().join("copy.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
             Operation::Rename {
                 path: text(&tree.path().join("rename.txt")),
@@ -134,16 +136,19 @@ fn undoes_in_reverse_order() {
                 destination: tree.path().join("created"),
                 strategy: Strategy::Mkdir,
                 identity: None,
+                external: false,
             },
             UndoStep {
                 operation: Operation::Copy {
                     source: text(&tree.path().join("a.txt")),
                     destination_dir: text(&tree.path().join("created")),
+                    destination_name: None,
                 },
                 source: tree.path().join("a.txt"),
                 destination: tree.path().join("created/a.txt"),
                 strategy: Strategy::Copy,
                 identity: capture_identity(&tree.path().join("created/a.txt")),
+                external: false,
             },
         ],
     };
@@ -169,6 +174,7 @@ fn undo_refuses_to_overwrite_a_recreated_original() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
     );
     let outcome = apply_plan(&tree, &stored, &trash);
@@ -203,6 +209,7 @@ fn undoes_a_fifty_item_batch() {
             .map(|index| Operation::Move {
                 source: text(&tree.path().join(format!("batch/file-{index:02}.txt"))),
                 destination_dir: text(&tree.path().join("dest")),
+                destination_name: None,
             })
             .collect(),
     );
@@ -289,6 +296,7 @@ fn retried_undo_runs_the_remaining_steps_newest_first() {
                 destination: tree.path().join("d"),
                 strategy: Strategy::Mkdir,
                 identity: None,
+                external: false,
             },
             UndoStep {
                 operation: Operation::Mkdir {
@@ -299,6 +307,7 @@ fn retried_undo_runs_the_remaining_steps_newest_first() {
                 destination: tree.path().join("d/e"),
                 strategy: Strategy::Mkdir,
                 identity: None,
+                external: false,
             },
         ],
     };
@@ -336,6 +345,7 @@ fn undo_keeps_the_token_with_remaining_steps_after_a_failure() {
         vec![Operation::Move {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
     );
     let outcome = apply_plan(&tree, &stored, &trash);
@@ -445,6 +455,7 @@ fn copy_undo_moves_the_copy_to_trash() {
         vec![Operation::Copy {
             source: text(&tree.path().join("a.txt")),
             destination_dir: text(&tree.path().join("target")),
+            destination_name: None,
         }],
     );
     let outcome = apply_plan(&tree, &stored, &trash);
@@ -472,6 +483,7 @@ fn trash_steps_are_not_recorded() {
             Operation::Move {
                 source: text(&tree.path().join("kept.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             },
         ],
     );
@@ -505,6 +517,7 @@ fn token_is_single_use_through_app_state() {
             vec![Operation::Move {
                 source: text(&tree.path().join("a.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             }],
         )
         .expect("plan");
@@ -539,6 +552,7 @@ fn automation_approval_is_off_by_default_through_app_state() {
             vec![Operation::Move {
                 source: text(&tree.path().join("a.txt")),
                 destination_dir: text(&tree.path().join("target")),
+                destination_name: None,
             }],
         )
         .expect("plan");

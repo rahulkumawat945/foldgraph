@@ -72,6 +72,27 @@ pub fn canonical_directory(path: &Path) -> Result<PathBuf, PathSafetyError> {
     Ok(canonical)
 }
 
+/// Resolve a path recorded from an OS drop batch, which may live outside the
+/// open root. The parent is canonicalized, the leaf is kept un-followed.
+///
+/// This is not a containment check: callers use it only for paths the window
+/// received from the OS drag-and-drop event, never for renderer-supplied
+/// paths.
+pub fn resolve_external_leaf(candidate: &Path) -> Result<PathBuf, PathSafetyError> {
+    if !candidate.is_absolute() {
+        return Err(PathSafetyError::NotFound(candidate.to_path_buf()));
+    }
+    let Some(name) = candidate.file_name() else {
+        return Err(PathSafetyError::NotFound(candidate.to_path_buf()));
+    };
+    let Some(parent) = candidate.parent() else {
+        return Err(PathSafetyError::NotFound(candidate.to_path_buf()));
+    };
+    let canonical_parent =
+        fs::canonicalize(parent).map_err(|source| io_error(parent.to_path_buf(), source))?;
+    Ok(canonical_parent.join(name))
+}
+
 /// A canonical root directory. Every path handed to the filesystem is
 /// resolved against it.
 #[derive(Debug, Clone)]

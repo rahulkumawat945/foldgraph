@@ -31,6 +31,7 @@ fn plan_shows_conflicts_and_apply_is_rejected_without_mutation() {
             vec![Operation::Move {
                 source: text(&tree.path().join("report.txt")),
                 destination_dir: text(&tree.path().join("archive")),
+                destination_name: None,
             }],
         )
         .expect("plan");
@@ -74,6 +75,7 @@ fn applies_and_undoes_a_fifty_item_batch_through_app_state() {
         .map(|index| Operation::Move {
             source: text(&tree.path().join(format!("batch/file-{index:02}.txt"))),
             destination_dir: text(&tree.path().join("dest")),
+            destination_name: None,
         })
         .collect();
 

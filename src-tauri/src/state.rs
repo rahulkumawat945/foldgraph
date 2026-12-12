@@ -16,17 +16,22 @@ use crate::core::inspect::{self, NodeDetails};
 use crate::core::journal::{Journal, JournalEntry};
 use crate::core::path_safety::{self, RootDir};
 use crate::core::plan::{
-    self, ApplyResult, Operation, OperationPlan, StoredPlan, SystemVolumeProbe,
+    self, ApplyResult, ImportItem, ImportMode, Operation, OperationPlan, StoredPlan,
+    SystemVolumeProbe,
 };
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
 use crate::core::undo::{self, UndoRecord};
+use uuid::Uuid;
 
 /// Maximum number of unconsumed plans kept in memory.
 pub const MAX_PLANS: usize = 20;
 
 /// Maximum number of undo batches kept in memory.
 pub const MAX_UNDO_RECORDS: usize = 20;
+
+/// Maximum number of OS drop batches kept in memory.
+pub const MAX_DROP_BATCHES: usize = 8;
 
 /// Plans in planning order, oldest first.
 #[derive(Default)]
@@ -106,6 +111,50 @@ impl UndoStore {
     }
 }
 
+/// One OS drag-and-drop batch, indexed by the renderer.
+#[derive(Debug, Clone)]
+pub struct DropBatch {
+    pub paths: Vec<PathBuf>,
+    pub created_at: i64,
+}
+
+/// Drop batches in arrival order, oldest first.
+#[derive(Default)]
+struct DropStore {
+    entries: HashMap<String, DropBatch>,
+    order: VecDeque<String>,
+}
+
+impl DropStore {
+    fn record(&mut self, paths: Vec<PathBuf>, now: i64) -> String {
+        let id = Uuid::new_v4().to_string();
+        self.order.push_back(id.clone());
+        self.entries.insert(
+            id.clone(),
+            DropBatch {
+                paths,
+                created_at: now,
+            },
+        );
+        while self.entries.len() > MAX_DROP_BATCHES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        id
+    }
+
+    fn get(&self, id: &str) -> Option<DropBatch> {
+        self.entries.get(id).cloned()
+    }
+
+    fn remove(&mut self, id: &str) -> Option<DropBatch> {
+        self.order.retain(|entry| entry != id);
+        self.entries.remove(id)
+    }
+}
+
 /// Shared state for FoldGraph commands.
 ///
 /// The registry mutex is held only while roots and recents are updated. Icon
@@ -115,6 +164,7 @@ pub struct AppState {
     icons: Mutex<IconCache>,
     plans: Mutex<PlanStore>,
     undo_records: Mutex<UndoStore>,
+    drops: Mutex<DropStore>,
     journal: Mutex<Journal>,
     automation: Mutex<HashSet<String>>,
     stops: Mutex<HashSet<String>>,
@@ -130,6 +180,7 @@ impl AppState {
             icons: Mutex::new(IconCache::new(icons::ICON_CACHE_CAPACITY)),
             plans: Mutex::new(PlanStore::default()),
             undo_records: Mutex::new(UndoStore::default()),
+            drops: Mutex::new(DropStore::default()),
             journal: Mutex::new(Journal::new(app_data_dir)),
             automation: Mutex::new(HashSet::new()),
             stops: Mutex::new(HashSet::new()),
@@ -279,6 +330,98 @@ impl AppState {
         let public = stored.plan.clone();
         self.plans().insert(stored, now);
         Ok(public)
+    }
+
+    /// Record an OS drag-and-drop batch and return its id. Only paths the
+    /// window received from the OS go in here; the renderer can never add to
+    /// a batch.
+    pub fn record_drop(&self, paths: Vec<PathBuf>) -> String {
+        let mut seen = HashSet::new();
+        let unique: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        let now = chrono::Utc::now().timestamp();
+        self.drops().record(unique, now)
+    }
+
+    /// Plan an import from a recorded drop batch into a directory inside the
+    /// open root. The renderer only supplies indices, never paths.
+    pub fn plan_import(
+        &self,
+        root_id: &str,
+        drop_id: &str,
+        destination_dir: &str,
+        mode: &str,
+        items: Vec<ImportItem>,
+    ) -> Result<OperationPlan, String> {
+        let mode =
+            ImportMode::parse(mode).map_err(|error| Self::command_error("plan_import", error))?;
+        let batch = self.drops().get(drop_id).ok_or_else(|| {
+            Self::command_error(
+                "plan_import",
+                format!("unknown or expired drop batch: {drop_id}"),
+            )
+        })?;
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("plan_import", error))?;
+        let now = chrono::Utc::now().timestamp();
+
+        let stored = plan::plan_import(
+            &root,
+            root_id,
+            &batch.paths,
+            destination_dir,
+            mode,
+            items,
+            now,
+            &SystemVolumeProbe,
+        )
+        .map_err(|error| Self::command_error("plan_import", error))?;
+        let public = stored.plan.clone();
+        self.plans().insert(stored, now);
+        Ok(public)
+    }
+
+    /// The first free Keep Both name in one folder.
+    pub fn next_available_name(
+        &self,
+        root_id: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let root = self.root_dir(root_id, "next_available_name")?;
+        plan::next_available_name(&root, dir, name)
+            .map_err(|error| Self::command_error("next_available_name", error))
+    }
+
+    /// Forget one recorded drop batch once its plan no longer needs it.
+    pub fn release_drop(&self, drop_id: &str) {
+        self.drops().remove(drop_id);
+    }
+
+    /// Reveal the platform Trash folder so a toast can offer "Reveal".
+    pub fn reveal_trash(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            return opener::open(Path::new("shell:RecycleBinFolder"))
+                .map_err(|error| Self::command_error("reveal_trash", error));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let directory = trash_directory().ok_or_else(|| {
+                Self::command_error("reveal_trash", "could not locate the Trash folder")
+            })?;
+            if !directory.is_dir() {
+                return Err(Self::command_error(
+                    "reveal_trash",
+                    format!("the Trash folder is missing: {}", directory.display()),
+                ));
+            }
+            opener::reveal(&directory).map_err(|error| Self::command_error("reveal_trash", error))
+        }
     }
 
     /// Apply a stored plan. Progress is reported after every attempted step.
@@ -487,6 +630,12 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn drops(&self) -> MutexGuard<'_, DropStore> {
+        self.drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn journal(&self) -> MutexGuard<'_, Journal> {
         self.journal
             .lock()
@@ -509,4 +658,22 @@ impl AppState {
         eprintln!("foldgraph {context}: {error}");
         format!("{context}: {error}")
     }
+}
+
+/// Best-effort platform Trash location for the Reveal action.
+#[cfg(not(windows))]
+fn trash_directory() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")?;
+        return Some(PathBuf::from(home).join(".Trash"));
+    }
+
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        let candidate = PathBuf::from(data_home).join("Trash");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".local/share/Trash"))
 }

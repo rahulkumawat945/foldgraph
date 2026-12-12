@@ -8,7 +8,7 @@ use std::path::Path;
 
 use foldgraph::core::inspect::NodeDetails;
 use foldgraph::core::journal::JournalEntry;
-use foldgraph::core::plan::{ApplyResult, Operation, OperationPlan};
+use foldgraph::core::plan::{ApplyResult, ImportItem, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
 use foldgraph::state::AppState;
@@ -131,6 +131,36 @@ pub fn plan_ops(
     state: State<'_, AppState>,
 ) -> Result<OperationPlan, String> {
     state.plan_ops(&root_id, ops)
+}
+
+/// Plan a move/copy of an OS drop batch into a folder inside the root.
+#[tauri::command]
+pub fn plan_import(
+    root_id: String,
+    drop_id: String,
+    destination_dir: String,
+    mode: String,
+    items: Vec<ImportItem>,
+    state: State<'_, AppState>,
+) -> Result<OperationPlan, String> {
+    state.plan_import(&root_id, &drop_id, &destination_dir, &mode, items)
+}
+
+/// Suggest the first free Keep Both name in a folder.
+#[tauri::command(async)]
+pub fn next_available_name(
+    root_id: String,
+    dir: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state.next_available_name(&root_id, &dir, &name)
+}
+
+/// Reveal the platform Trash folder.
+#[tauri::command(async)]
+pub fn reveal_trash(state: State<'_, AppState>) -> Result<(), String> {
+    state.reveal_trash()
 }
 
 /// Apply a stored plan. Emits `op-progress` after each attempted step.

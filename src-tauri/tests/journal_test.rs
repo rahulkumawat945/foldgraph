@@ -113,6 +113,7 @@ fn journal_failures_do_not_fail_the_operation() {
             vec![foldgraph::core::plan::Operation::Move {
                 source: tree.path().join("a.txt").to_string_lossy().into_owned(),
                 destination_dir: tree.path().join("target").to_string_lossy().into_owned(),
+                destination_name: None,
             }],
         )
         .expect("plan");
