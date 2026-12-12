@@ -764,7 +764,7 @@ pub(crate) fn same_file(left: &Path, right: &Path) -> bool {
 }
 
 fn existing_source(root: &RootDir, raw: &str) -> Result<PathBuf, PlanError> {
-    let resolved = root.resolve_leaf(Path::new(raw))?;
+    let resolved = root.resolve_mutation_leaf(Path::new(raw))?;
     match fs::symlink_metadata(&resolved) {
         Ok(_) => Ok(resolved),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Err(

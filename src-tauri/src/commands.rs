@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use foldgraph::core::inspect::NodeDetails;
 use foldgraph::core::journal::JournalEntry;
 use foldgraph::core::plan::{ApplyResult, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
@@ -64,8 +65,14 @@ pub fn recents(state: State<'_, AppState>) -> Result<Vec<RootInfo>, String> {
     Ok(state.recents())
 }
 
-/// List one directory's children.
+/// The root launch should reopen, or `None` after the user closed it.
 #[tauri::command]
+pub fn current_root(state: State<'_, AppState>) -> Result<Option<RootInfo>, String> {
+    Ok(state.current_root())
+}
+
+/// List one directory's children.
+#[tauri::command(async)]
 pub fn list_children(
     root_id: String,
     dir: String,
@@ -75,7 +82,7 @@ pub fn list_children(
 }
 
 /// Return an icon as a PNG or SVG data URL.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_icon(
     root_id: String,
     path: String,
@@ -84,8 +91,30 @@ pub fn get_icon(
     state.get_icon(&root_id, &path)
 }
 
+/// Inspector details for one node.
+#[tauri::command(async)]
+pub fn node_details(
+    root_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<NodeDetails, String> {
+    state.node_details(&root_id, &path)
+}
+
+/// Reveal one node in the OS file manager.
+#[tauri::command(async)]
+pub fn reveal(root_id: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.reveal(&root_id, &path)
+}
+
+/// Open one node with the OS default application.
+#[tauri::command(async)]
+pub fn open_path(root_id: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.open_path(&root_id, &path)
+}
+
 /// Build a depth-capped snapshot for the agent seam.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn snapshot(
     root_id: String,
     depth: u8,

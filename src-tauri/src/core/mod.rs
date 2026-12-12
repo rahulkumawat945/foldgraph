@@ -7,6 +7,7 @@
 
 pub mod apply;
 pub mod icons;
+pub mod inspect;
 pub mod journal;
 pub mod names;
 pub mod path_safety;

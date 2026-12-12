@@ -290,7 +290,7 @@ fn preflight(root: &RootDir, plan: &StoredPlan, now: i64) -> Result<(), ApplyErr
         }
 
         if !step.source.as_os_str().is_empty() {
-            let resolved = root.resolve_leaf(&step.source)?;
+            let resolved = root.resolve_mutation_leaf(&step.source)?;
             if resolved != step.source {
                 return Err(ApplyError::Stale(
                     "a source path now resolves elsewhere".to_owned(),
@@ -304,7 +304,7 @@ fn preflight(root: &RootDir, plan: &StoredPlan, now: i64) -> Result<(), ApplyErr
         }
 
         if !step.destination.as_os_str().is_empty() {
-            let resolved = root.resolve_leaf(&step.destination)?;
+            let resolved = root.resolve_mutation_leaf(&step.destination)?;
             if resolved != step.destination {
                 return Err(ApplyError::Stale(
                     "a destination path now resolves elsewhere".to_owned(),

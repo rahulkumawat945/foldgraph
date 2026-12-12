@@ -232,6 +232,38 @@ fn snapshot_counts_every_returned_node() {
 }
 
 #[test]
+fn snapshot_caps_at_five_thousand_nodes_and_truncates() {
+    let tree = build_many_tree(6_000);
+    let root = RootDir::new(&tree.path().join("many")).expect("root");
+    let snap = snapshot(&root, "root-test", MAX_SNAPSHOT_DEPTH).expect("snapshot");
+
+    assert_eq!(snap.node_count, MAX_SNAPSHOT_NODES as u32);
+    assert!(snap.truncated, "the boundary must report truncation");
+    assert_eq!(count_nodes(&snap.root), snap.node_count);
+}
+
+#[test]
+fn snapshot_derives_child_counts_from_collected_children() {
+    let tree = build_small_tree();
+    let root = root_for(&tree);
+    let snap = snapshot(&root, "root-test", MAX_SNAPSHOT_DEPTH).expect("snapshot");
+
+    let alpha = child(&snap.root, "alpha").expect("alpha");
+    assert_eq!(alpha.node.child_count, Some(2));
+    assert_eq!(alpha.node.has_children, Some(true));
+    let beta = child(&snap.root, "beta").expect("beta");
+    assert_eq!(beta.node.child_count, Some(1));
+
+    // At the depth limit children are not collected, so the count is unknown
+    // rather than a second directory read.
+    let shallow = snapshot(&root, "root-test", 2).expect("shallow snapshot");
+    let beta = child(&shallow.root, "beta").expect("beta");
+    let gamma = child(beta, "gamma").expect("gamma");
+    assert_eq!(gamma.node.child_count, None);
+    assert_eq!(gamma.node.has_children, None);
+}
+
+#[test]
 fn snapshot_never_follows_a_symlink_loop() {
     let tree = build_flags_tree();
     let root_path = tree.path().to_path_buf();

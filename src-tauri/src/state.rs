@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::core::apply::{self, ApplyError, Approval, OpProgress, SystemTrash};
 use crate::core::icons::{self, IconCache, IconKey};
+use crate::core::inspect::{self, NodeDetails};
 use crate::core::journal::{Journal, JournalEntry};
 use crate::core::path_safety::{self, RootDir};
 use crate::core::plan::{
@@ -140,25 +141,53 @@ impl AppState {
         let canonical = path_safety::canonical_directory(path.as_ref())
             .map_err(|error| Self::command_error("open_root", error))?;
 
-        let mut roots = self.roots();
-        let info = roots.open_canonical(canonical);
-        if let Err(error) = roots.persist() {
-            // Losing recents should not block opening a folder.
-            eprintln!("foldgraph open_root: could not save recents: {error}");
+        // Snapshot under the lock, write after it is released: filesystem I/O
+        // must never run while the registry mutex is held.
+        let (info, write) = {
+            let mut roots = self.roots();
+            let info = roots.open_canonical(canonical);
+            (info, roots.recents_write())
+        };
+        match write {
+            Ok(write) => {
+                if let Err(error) = write.write() {
+                    // Losing recents should not block opening a folder.
+                    eprintln!("foldgraph open_root: could not save recents: {error}");
+                }
+            }
+            Err(error) => eprintln!("foldgraph open_root: could not serialize recents: {error}"),
         }
         Ok(info)
     }
 
     /// Close an open root.
     pub fn close_root(&self, root_id: &str) -> Result<(), String> {
-        self.roots()
-            .close(root_id)
-            .map_err(|error| Self::command_error("close_root", error))
+        let write = {
+            let mut roots = self.roots();
+            roots
+                .close(root_id)
+                .map_err(|error| Self::command_error("close_root", error))?;
+            roots.recents_write()
+        };
+        match write {
+            Ok(write) => {
+                if let Err(error) = write.write() {
+                    eprintln!("foldgraph close_root: could not save recents: {error}");
+                }
+            }
+            Err(error) => eprintln!("foldgraph close_root: could not serialize recents: {error}"),
+        }
+        Ok(())
     }
 
     /// Recent roots, most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.roots().recents()
+    }
+
+    /// The root launch should reopen, or `None` after the user closed it.
+    pub fn current_root(&self) -> Option<RootInfo> {
+        self.roots().current()
     }
 
     /// List one directory inside a root.
@@ -195,6 +224,37 @@ impl AppState {
         let data_url = icons::icon_data_url(&resolved, metadata.is_dir());
         self.icons().insert(key, data_url.clone());
         Ok(data_url)
+    }
+
+    /// Inspector facts for one node. The leaf is not followed, so a symlink is
+    /// described as a link even when its target is outside the root.
+    pub fn node_details(&self, root_id: &str, path: &str) -> Result<NodeDetails, String> {
+        let root = self.root_dir(root_id, "node_details")?;
+        let target = root
+            .resolve_leaf(Path::new(path))
+            .map_err(|error| Self::command_error("node_details", error))?;
+        inspect::details(&target).map_err(|error| Self::command_error("node_details", error))
+    }
+
+    /// Ask the OS to reveal one node in the file manager. The link itself may
+    /// be revealed; following it is not required.
+    pub fn reveal(&self, root_id: &str, path: &str) -> Result<(), String> {
+        let root = self.root_dir(root_id, "reveal")?;
+        let target = root
+            .resolve_leaf(Path::new(path))
+            .map_err(|error| Self::command_error("reveal", error))?;
+        opener::reveal(&target).map_err(|error| Self::command_error("reveal", error))
+    }
+
+    /// Open one node with the OS default application. The target is resolved
+    /// through links and must stay inside the root, so an escaping symlink
+    /// cannot be opened through the app.
+    pub fn open_path(&self, root_id: &str, path: &str) -> Result<(), String> {
+        let root = self.root_dir(root_id, "open_path")?;
+        let target = root
+            .resolve_existing(Path::new(path))
+            .map_err(|error| Self::command_error("open_path", error))?;
+        opener::open(&target).map_err(|error| Self::command_error("open_path", error))
     }
 
     /// Build a depth-capped snapshot for the agent seam.
@@ -396,6 +456,11 @@ impl AppState {
         self.roots()
             .path(root_id)
             .map_err(|error| Self::command_error("root", error))
+    }
+
+    fn root_dir(&self, root_id: &str, context: &str) -> Result<RootDir, String> {
+        let root_path = self.root_path(root_id)?;
+        RootDir::new(&root_path).map_err(|error| Self::command_error(context, error))
     }
 
     fn roots(&self) -> MutexGuard<'_, RootRegistry> {

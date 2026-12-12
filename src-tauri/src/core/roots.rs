@@ -62,7 +62,7 @@ impl From<PathSafetyError> for RootError {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecentsData {
     #[serde(default)]
@@ -74,6 +74,38 @@ struct RecentsData {
 struct RecentsStore {
     file: PathBuf,
     data: RecentsData,
+}
+
+/// A snapshot of the recents data ready to be written after the registry lock
+/// is released. Writing can block on the filesystem, so the registry never
+/// holds its mutex across this.
+#[derive(Debug)]
+pub struct RecentsWrite {
+    file: PathBuf,
+    data: RecentsData,
+}
+
+impl RecentsWrite {
+    /// Write the recents file atomically (temp file + rename).
+    pub fn write(self) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.data)
+            .map_err(|error| io::Error::other(format!("cannot serialize recents: {error}")))?;
+
+        if let Some(parent) = self.file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let temporary = self.file.with_extension("json.tmp");
+        fs::write(&temporary, bytes)?;
+
+        #[cfg(windows)]
+        {
+            // `rename` does not replace an existing file on Windows.
+            let _ = fs::remove_file(&self.file);
+        }
+
+        fs::rename(&temporary, &self.file)
+    }
 }
 
 impl RecentsStore {
@@ -117,22 +149,14 @@ impl RecentsStore {
     }
 
     fn save(&self) -> io::Result<()> {
-        if let Some(parent) = self.file.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        self.write_snapshot()?.write()
+    }
 
-        let json = serde_json::to_vec_pretty(&self.data)
-            .map_err(|error| io::Error::other(format!("cannot serialize recents: {error}")))?;
-        let temporary = self.file.with_extension("json.tmp");
-        fs::write(&temporary, json)?;
-
-        #[cfg(windows)]
-        {
-            // `rename` does not replace an existing file on Windows.
-            let _ = fs::remove_file(&self.file);
-        }
-
-        fs::rename(&temporary, &self.file)
+    fn write_snapshot(&self) -> io::Result<RecentsWrite> {
+        Ok(RecentsWrite {
+            file: self.file.clone(),
+            data: self.data.clone(),
+        })
     }
 }
 
@@ -167,12 +191,12 @@ impl RootRegistry {
         registry
     }
 
-    /// Canonicalize and open a folder, updating recents.
+    /// Canonicalize and open a folder. Pure in-memory; callers take the
+    /// recents write via [`Self::recents_write`] and flush it after releasing
+    /// their registry lock.
     pub fn open(&mut self, path: &Path) -> Result<RootInfo, RootError> {
         let canonical = path_safety::canonical_directory(path)?;
-        let info = self.open_canonical(canonical);
-        self.persist_best_effort();
-        Ok(info)
+        Ok(self.open_canonical(canonical))
     }
 
     /// Open an already-canonical folder. Pure in-memory; callers persist when
@@ -196,7 +220,6 @@ impl RootRegistry {
         match self.roots.remove(root_id) {
             Some(path) => {
                 self.store.clear_last_if(&display_path(&path));
-                self.persist_best_effort();
                 Ok(())
             }
             None => Err(RootError::UnknownRoot(root_id.to_owned())),
@@ -211,21 +234,41 @@ impl RootRegistry {
             .ok_or_else(|| RootError::UnknownRoot(root_id.to_owned()))
     }
 
+    /// The root that launch should reopen: the persisted last root, but only
+    /// while it is attached. A closed root clears the pointer, so quitting
+    /// after a close does not reopen it on the next launch.
+    pub fn current(&self) -> Option<RootInfo> {
+        let last = self.store.last_root()?;
+        let (root_id, canonical) = self
+            .roots
+            .iter()
+            .find(|(_, path)| display_path(path) == last)?;
+        let last_opened_at = self
+            .store
+            .recents()
+            .into_iter()
+            .find(|entry| entry.path == last)
+            .map(|entry| entry.last_opened_at)
+            .unwrap_or(0);
+
+        Some(RootInfo {
+            root_id: root_id.clone(),
+            path: display_path(canonical),
+            name: display_name(canonical),
+            last_opened_at,
+        })
+    }
+
     /// Most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.store.recents()
     }
 
-    /// Write the recents file. Exposed so app state can persist outside a hot
-    /// path without duplicating the JSON format.
-    pub fn persist(&self) -> io::Result<()> {
-        self.store.save()
-    }
-
-    fn persist_best_effort(&self) {
-        if let Err(error) = self.store.save() {
-            eprintln!("foldgraph: could not save recents: {error}");
-        }
+    /// Snapshot the recents file. The returned write must be performed after
+    /// the registry lock is released, so filesystem I/O never runs under the
+    /// mutex.
+    pub fn recents_write(&self) -> io::Result<RecentsWrite> {
+        self.store.write_snapshot()
     }
 
     fn assign_root_id(&self, canonical: &Path) -> String {

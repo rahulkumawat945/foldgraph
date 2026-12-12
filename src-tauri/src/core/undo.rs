@@ -167,7 +167,7 @@ pub fn undo(root: &RootDir, record: &UndoRecord, trash: &dyn TrashSink) -> UndoR
 fn reverse_step(root: &RootDir, step: &UndoStep, trash: &dyn TrashSink) -> Result<(), String> {
     if !step.destination.as_os_str().is_empty() {
         let resolved = root
-            .resolve_leaf(&step.destination)
+            .resolve_mutation_leaf(&step.destination)
             .map_err(|error| error.to_string())?;
         if resolved != step.destination {
             return Err(format!(
@@ -178,7 +178,7 @@ fn reverse_step(root: &RootDir, step: &UndoStep, trash: &dyn TrashSink) -> Resul
     }
     if !step.source.as_os_str().is_empty() {
         let resolved = root
-            .resolve_leaf(&step.source)
+            .resolve_mutation_leaf(&step.source)
             .map_err(|error| error.to_string())?;
         if resolved != step.source {
             return Err(format!(
