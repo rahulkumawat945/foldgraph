@@ -219,6 +219,8 @@ export function createGraphView(options) {
   let editing = null;
   let matchPaths = new Set();
   let searchQuery = "";
+  let planSources = new Set();
+  let planDestinations = new Set();
 
   // Icon loading: bounded concurrency, one cache, fallbacks never break a row.
   const iconCache = new Map();
@@ -449,6 +451,7 @@ export function createGraphView(options) {
 
     applySelection(selectedPaths, selectedPath, selectedAncestors);
     applySearch(searchQuery, matchPaths);
+    applyPlanHighlight();
     applyTransform();
   }
 
@@ -816,11 +819,36 @@ export function createGraphView(options) {
     }
   }
 
+  /**
+   * Ring the source and destination nodes of one Plan Sheet row. Only visible
+   * nodes are marked, and a structural render reapplies the same sets; nothing
+   * here changes selection, folding, or expansion.
+   * @param {{ sources?: string[], destinations?: string[] } | null} highlight
+   */
+  function setPlanHighlight(highlight) {
+    planSources = new Set(highlight?.sources ?? []);
+    planDestinations = new Set(highlight?.destinations ?? []);
+    applyPlanHighlight();
+  }
+
+  function applyPlanHighlight() {
+    for (const [path, element] of rowElements) {
+      element.classList.toggle("is-plan-source", planSources.has(path));
+      element.classList.toggle("is-plan-destination", planDestinations.has(path));
+    }
+    for (const [path, element] of groupElements) {
+      element.classList.toggle("is-plan-source", planSources.has(path));
+      element.classList.toggle("is-plan-destination", planDestinations.has(path));
+    }
+  }
+
   function clear() {
     layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
     rowElements.clear();
     groupElements.clear();
     edgeElements = [];
+    planSources = new Set();
+    planDestinations = new Set();
     groupsLayer.replaceChildren();
     edgeLayer.replaceChildren();
   }
@@ -839,6 +867,7 @@ export function createGraphView(options) {
     focusPath,
     applySelection,
     applySearch,
+    setPlanHighlight,
     requestIcon,
     getZoom: () => scale,
     getBounds: () => ({ width: layout.width, height: layout.height }),

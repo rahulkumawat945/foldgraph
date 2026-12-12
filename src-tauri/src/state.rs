@@ -21,6 +21,7 @@ use crate::core::plan::{
 };
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
+use crate::core::settings::{RootSettings, SettingsStore};
 use crate::core::undo::{self, UndoRecord};
 use uuid::Uuid;
 
@@ -165,7 +166,7 @@ pub struct AppState {
     undo_records: Mutex<UndoStore>,
     drops: Mutex<DropStore>,
     journal: Mutex<Journal>,
-    automation: Mutex<HashSet<String>>,
+    settings: Mutex<SettingsStore>,
     stops: Mutex<HashSet<String>>,
 }
 
@@ -174,14 +175,15 @@ impl AppState {
     /// still exists.
     pub fn new(app_data_dir: impl Into<PathBuf>) -> Self {
         let app_data_dir = app_data_dir.into();
+        let settings = SettingsStore::load(&app_data_dir);
         Self {
             roots: Mutex::new(RootRegistry::load(&app_data_dir)),
             icons: Mutex::new(IconCache::new(icons::ICON_CACHE_CAPACITY)),
             plans: Mutex::new(PlanStore::default()),
             undo_records: Mutex::new(UndoStore::default()),
             drops: Mutex::new(DropStore::default()),
-            journal: Mutex::new(Journal::new(app_data_dir)),
-            automation: Mutex::new(HashSet::new()),
+            journal: Mutex::new(Journal::new(&app_data_dir)),
+            settings: Mutex::new(settings),
             stops: Mutex::new(HashSet::new()),
         }
     }
@@ -432,7 +434,13 @@ impl AppState {
     {
         let approval =
             Approval::parse(approval).map_err(|error| Self::command_error("apply_plan", error))?;
-        if approval == Approval::Automation && !self.automation_enabled(root_id) {
+        // Resolve the root before the approval gate so an unknown root always
+        // reports `unknown root`, never a misleading automation error.
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("apply_plan", error))?;
+        let automation_enabled = self.automation_enabled_for(&root_path);
+        if approval == Approval::Automation && !automation_enabled {
             return Err(Self::command_error(
                 "apply_plan",
                 ApplyError::AutomationDisabled,
@@ -451,22 +459,7 @@ impl AppState {
             ));
         }
 
-        let root_path = match self.root_path(root_id) {
-            Ok(path) => path,
-            Err(error) => {
-                self.plans().put_back(stored);
-                return Err(error);
-            }
-        };
-        let root = match RootDir::new(&root_path) {
-            Ok(root) => root,
-            Err(error) => {
-                self.plans().put_back(stored);
-                return Err(Self::command_error("apply_plan", error));
-            }
-        };
         let now = chrono::Utc::now().timestamp();
-        let automation_enabled = self.automation_enabled(root_id);
         let trash = SystemTrash;
         let should_stop = || self.stop_requested(plan_id);
 
@@ -571,18 +564,65 @@ impl AppState {
         self.stops().insert(plan_id.to_owned());
     }
 
-    /// Enable or disable automation approval for one root. Default is off.
-    pub fn set_automation(&self, root_id: &str, enabled: bool) {
-        let mut automation = self.automation();
-        if enabled {
-            automation.insert(root_id.to_owned());
-        } else {
-            automation.remove(root_id);
+    /// Enable or disable automation approval for one root. Default is off and
+    /// the choice is persisted by canonical path in `settings.json`.
+    pub fn set_automation(&self, root_id: &str, enabled: bool) -> Result<(), String> {
+        self.set_root_automation(root_id, enabled)
+            .map(|_settings| ())
+    }
+
+    /// Change one root's automation opt-in and return the new settings.
+    pub fn set_root_automation(
+        &self,
+        root_id: &str,
+        enabled: bool,
+    ) -> Result<RootSettings, String> {
+        let root_path = self.root_path(root_id)?;
+
+        // Mutate under the lock, then persist outside it: a settings write is
+        // filesystem I/O and must never block another command.
+        let (previous, write) = {
+            let mut settings = self.settings();
+            let previous = settings.is_automation_enabled(&root_path);
+            settings.set_automation(&root_path, enabled);
+            (previous, settings.write_snapshot())
+        };
+
+        match write.and_then(|write| write.write()) {
+            Ok(()) => Ok(Self::root_settings_for(root_id, &root_path, enabled)),
+            Err(error) => {
+                // The file is the source of truth after a restart; keep memory
+                // consistent with it.
+                self.settings().set_automation(&root_path, previous);
+                Err(Self::command_error("set_root_automation", error))
+            }
         }
     }
 
+    /// Automation and other settings for one open root.
+    pub fn root_settings(&self, root_id: &str) -> Result<RootSettings, String> {
+        let root_path = self.root_path(root_id)?;
+        let enabled = self.automation_enabled_for(&root_path);
+        Ok(Self::root_settings_for(root_id, &root_path, enabled))
+    }
+
     pub fn automation_enabled(&self, root_id: &str) -> bool {
-        self.automation().contains(root_id)
+        match self.root_path(root_id) {
+            Ok(path) => self.automation_enabled_for(&path),
+            Err(_) => false,
+        }
+    }
+
+    fn automation_enabled_for(&self, root_path: &Path) -> bool {
+        self.settings().is_automation_enabled(root_path)
+    }
+
+    fn root_settings_for(root_id: &str, root_path: &Path, enabled: bool) -> RootSettings {
+        RootSettings {
+            root_id: root_id.to_owned(),
+            path: root_path.to_string_lossy().into_owned(),
+            automation_enabled: enabled,
+        }
     }
 
     fn stop_requested(&self, plan_id: &str) -> bool {
@@ -636,8 +676,8 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn automation(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.automation
+    fn settings(&self) -> MutexGuard<'_, SettingsStore> {
+        self.settings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

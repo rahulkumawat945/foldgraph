@@ -121,6 +121,7 @@ function createFileManagement() {
     invoke,
     getRootId: rootId,
     refreshAfter: (mapping) => refreshAfter(mapping),
+    onPlanHighlight: (highlight) => graph?.setPlanHighlight(highlight),
   });
   drag = createDragController({
     viewport: document.getElementById("viewport"),
@@ -589,6 +590,7 @@ async function activateRoot(root) {
   ops?.resetHistory();
   drag?.cancel();
   ui.hideContextMenu();
+  graph?.setPlanHighlight(null);
   state.view = "graph";
   ui.setView("graph");
   renderStructure();
@@ -682,6 +684,7 @@ async function closeCurrentRoot() {
   ops?.resetHistory();
   drag?.cancel();
   ui.hideContextMenu();
+  graph?.setPlanHighlight(null);
   state.status = "Ready";
   ui.setSearchStatus("");
   const input = document.getElementById("search-input");
@@ -958,6 +961,15 @@ function toastError(error) {
   ui.showToast(friendly.message, null, "error");
 }
 
+/** Open the read-only journal sheet for the whole app. */
+function openJournal() {
+  if (!runtimeAvailable) {
+    ui.showToast("The Tauri runtime is not available.", null, "error");
+    return;
+  }
+  ui.showJournalSheet({ load: () => ops.journal() });
+}
+
 /* ----------------------------------------------------------------- events */
 
 function wireEvents() {
@@ -1019,6 +1031,9 @@ function wireEvents() {
   document.getElementById("btn-copy")?.addEventListener("click", copySelectedPath);
   document.getElementById("btn-undo")?.addEventListener("click", () => ops?.undo());
   document.getElementById("btn-redo")?.addEventListener("click", () => ops?.redo());
+  document
+    .getElementById("btn-journal")
+    ?.addEventListener("click", () => openJournal());
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("unhandledrejection", (event) => {

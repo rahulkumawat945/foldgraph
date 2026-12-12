@@ -11,6 +11,7 @@ use foldgraph::core::journal::JournalEntry;
 use foldgraph::core::plan::{ApplyResult, ImportItem, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
+use foldgraph::core::settings::RootSettings;
 use foldgraph::state::AppState;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
@@ -199,6 +200,23 @@ pub async fn undo(app: tauri::AppHandle, root_id: String, token: String) -> Resu
 #[tauri::command]
 pub fn journal_tail(limit: usize, state: State<'_, AppState>) -> Result<Vec<JournalEntry>, String> {
     Ok(state.journal_tail(limit))
+}
+
+/// Automation and other persisted settings for one open root.
+#[tauri::command]
+pub fn root_settings(root_id: String, state: State<'_, AppState>) -> Result<RootSettings, String> {
+    state.root_settings(&root_id)
+}
+
+/// Enable or disable automation approval for one root. The setting persists by
+/// canonical path and defaults to off; no plan or agent call can enable it.
+#[tauri::command]
+pub fn set_root_automation(
+    root_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<RootSettings, String> {
+    state.set_root_automation(&root_id, enabled)
 }
 
 /// Ask a running batch to stop after the current step.

@@ -563,7 +563,9 @@ fn automation_approval_is_off_by_default_through_app_state() {
     assert!(error.contains("automation is not enabled"));
     assert!(tree.path().join("a.txt").exists());
 
-    state.set_automation(&info.root_id, true);
+    state
+        .set_automation(&info.root_id, true)
+        .expect("enable automation");
     let result = state
         .apply_plan(&info.root_id, &plan.plan_id, "automation", "agent", |_| {})
         .expect("automation enabled");

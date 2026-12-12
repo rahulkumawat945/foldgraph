@@ -515,6 +515,7 @@ fn serializes_the_camel_case_wire_contract() {
     assert_eq!(value["steps"][0]["conflict"], json!("exists"));
     assert_eq!(value["steps"][0]["operation"]["kind"], json!("move"));
     assert!(value["steps"][0]["operation"]["destinationDir"].is_string());
+    assert_eq!(value["steps"][0]["sourceBytes"], json!(1));
 
     let parsed: Operation = serde_json::from_value(json!({
         "kind": "mkdir",
