@@ -112,6 +112,10 @@ impl UndoStore {
 }
 
 /// One OS drag-and-drop batch, indexed by the renderer.
+///
+/// Batches are capped at [`MAX_DROP_BATCHES`] and are not released eagerly:
+/// the renderer may re-plan an import (conflict resolution, then redo), so a
+/// batch stays addressable until the arrival-order cap evicts it.
 #[derive(Debug, Clone)]
 pub struct DropBatch {
     pub paths: Vec<PathBuf>,
@@ -147,11 +151,6 @@ impl DropStore {
 
     fn get(&self, id: &str) -> Option<DropBatch> {
         self.entries.get(id).cloned()
-    }
-
-    fn remove(&mut self, id: &str) -> Option<DropBatch> {
-        self.order.retain(|entry| entry != id);
-        self.entries.remove(id)
     }
 }
 
@@ -394,11 +393,6 @@ impl AppState {
         let root = self.root_dir(root_id, "next_available_name")?;
         plan::next_available_name(&root, dir, name)
             .map_err(|error| Self::command_error("next_available_name", error))
-    }
-
-    /// Forget one recorded drop batch once its plan no longer needs it.
-    pub fn release_drop(&self, drop_id: &str) {
-        self.drops().remove(drop_id);
     }
 
     /// Reveal the platform Trash folder so a toast can offer "Reveal".

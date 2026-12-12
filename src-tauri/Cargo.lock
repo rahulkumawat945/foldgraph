@@ -995,6 +995,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "file_icon_provider",
+ "objc2-app-kit",
  "opener",
  "rfd",
  "serde",

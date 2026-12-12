@@ -319,6 +319,18 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
       });
       const { statuses, unlisten } = await listenProgress(plan, progressSheet);
 
+      // The conflict sheet already renders plan warnings beside the decisions.
+      // When it never opened (no `exists` conflict), a dropped duplicate or a
+      // same-folder item would otherwise disappear without a trace; carry the
+      // first warning into the batch's closing toast instead.
+      const warnings = conflicts.length > 0 ? [] : plan.warnings ?? [];
+      const warningNote =
+        warnings.length > 0
+          ? `${warnings[0]}${warnings.length > 1 ? ` (+${warnings.length - 1} more)` : ""}`
+          : "";
+      const closing = (message) =>
+        warningNote ? `${message}. ${warningNote}` : message;
+
       let result;
       try {
         result = await invoke("apply_plan", {
@@ -353,23 +365,27 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
         }
         if ((result.failed ?? 0) > 0) {
           ui.showToast(
-            `${result.completed} done, ${result.failed} failed. Open the progress list for details.`,
+            closing(
+              `${result.completed} done, ${result.failed} failed. Open the progress list for details.`,
+            ),
             null,
             "error",
           );
         } else if (request.trash) {
-          ui.showToast(request.label ?? "Moved items to Trash", {
+          ui.showToast(closing(request.label ?? "Moved items to Trash"), {
             label: "Reveal",
             onClick: () => revealTrash(request.trashParent),
           });
         } else if (result.undoToken && !request.noUndo) {
-          ui.showToast(request.label ?? "Done", {
+          ui.showToast(closing(request.label ?? "Done"), {
             label: "Undo",
             onClick: () => undo(),
           });
         } else {
-          ui.showToast(request.label ?? "Done");
+          ui.showToast(closing(request.label ?? "Done"));
         }
+      } else if (warningNote) {
+        ui.showToast(warningNote);
       }
       return { ok: true, result, plan, request: finalRequest };
     } catch (error) {

@@ -193,6 +193,13 @@ function renderStructure(options = {}) {
 function renderChrome() {
   const root = state.root;
   const node = selectedNode();
+  const viewport = document.getElementById("viewport");
+  if (viewport) {
+    // Empty canvas targets the open root; folder rows, group headers,
+    // breadcrumbs, and the sidebar root override this with their own path.
+    if (root) viewport.dataset.dropPath = root.path;
+    else delete viewport.dataset.dropPath;
+  }
 
   ui.renderToolbar({
     hasRoot: Boolean(root),

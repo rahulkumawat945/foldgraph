@@ -373,7 +373,13 @@ export function createDragController({
 
   /**
    * Feed one `external-drag` event from the Tauri window.
-   * @param {{ phase: string, dropId: string | null, paths: string[], position: { x: number, y: number } | null }} payload
+   *
+   * `position` is already in webview CSS pixels: the backend converts the
+   * platform's native units once (AppKit points on macOS, physical pixels on
+   * Windows). `copy` is the native Option/Alt state read at drop time, which
+   * the renderer cannot observe while Finder owns the keyboard; `null` falls
+   * back to the renderer-tracked Alt key.
+   * @param {{ phase: string, dropId: string | null, paths: string[], position: { x: number, y: number } | null, copy: boolean | null }} payload
    */
   function handleExternalEvent(payload) {
     if (!payload || typeof payload.phase !== "string") return;
@@ -382,10 +388,11 @@ export function createDragController({
       return;
     }
 
-    const ratio = window.devicePixelRatio || 1;
     const position = payload.position
-      ? { x: payload.position.x / ratio, y: payload.position.y / ratio }
+      ? { x: payload.position.x, y: payload.position.y }
       : session?.position ?? null;
+    const nativeCopy =
+      typeof payload.copy === "boolean" ? payload.copy : null;
 
     if (payload.phase === "enter") {
       cleanup();
@@ -401,7 +408,7 @@ export function createDragController({
         active: true,
         sources: [],
         primary: null,
-        copy: altHeld,
+        copy: nativeCopy ?? altHeld,
         target: null,
         rejected: null,
         springTimer: 0,
@@ -423,7 +430,7 @@ export function createDragController({
       session.lastX = position?.x ?? session.lastX;
       session.lastY = position?.y ?? session.lastY;
       if (position) positionGhost(position.x, position.y);
-      updateCopy(altHeld);
+      updateCopy(nativeCopy ?? altHeld);
       updateTarget(session.lastX, session.lastY);
       return;
     }
@@ -437,7 +444,7 @@ export function createDragController({
       const paths = dedupe(payload.paths ?? finished.paths);
       const target = session.target?.path ?? null;
       const dropId = payload.dropId ?? finished.dropId;
-      const copy = altHeld;
+      const copy = nativeCopy ?? altHeld;
       cleanup();
       if (target && dropId && paths.length > 0) {
         onExternalDrop({ dropId, paths, destination: target, copy });

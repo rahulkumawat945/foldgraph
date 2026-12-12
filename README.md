@@ -43,6 +43,9 @@ branch-group graph:
 - Spring-load: hovering a collapsed folder for 600 ms during a drag opens and loads it.
 - External drop-in from Finder: the window records the OS batch in Rust and the renderer may only
   reference it by `dropId` + indices. Same-volume moves, cross-volume copies, Option forces copy.
+  The window bridge converts native drag coordinates to CSS pixels once (AppKit points on macOS,
+  physical pixels on Windows) and reports the live Option/Alt state, so a Retina window and a
+  Finder Option-drag behave like internal drags.
 - Inline rename on Return/F2/context menu (select-all, Escape reverts, case-only renames through
   the engine's temporary name) and inline New Folder (`Cmd/Ctrl+Shift+N`).
 - Move to Trash through the `trash` crate, with confirmation for folders and multi-selections,
@@ -221,7 +224,25 @@ case-only rename target, and a file outside the root for the Finder drop.
 12. Right-click a row and exercise all nine items; Shift+F10 opens the same menu for the focused
     row; Escape and outside-click close it.
 13. Drag a file from Finder into the window: same volume moves, Option copies, cross-volume copies,
-    and dropping the same batch twice is ignored; drop on a file row is rejected.
+    and dropping the same batch twice is ignored; drop on a file row is rejected. Drop coordinates
+    must land under the pointer on a Retina display (DPR 2), and Option must be read while Finder
+    still owns the keyboard.
+
+### Renderer acceptance harness (dev only)
+
+The M2 renderer flows can be replayed in Chromium without a build. The script serves the real
+`src/` modules and stubs the Tauri command bus with plan/apply/undo semantics; Playwright is the
+only peer dependency and is not installed by this repository:
+
+```bash
+PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
+```
+
+It runs every check at `deviceScaleFactor` 1 and 2. The DPR-2 pass is the regression guard for the
+Finder drop coordinates: external payloads are CSS pixels, so a renderer that divided by
+`devicePixelRatio` would miss the target. It also feeds the native `copy` flag, checks the
+no-sheet warning toast, the five-item one-plan/one-undo path, the descendant rejection, and the
+Keep Both default.
 
 ## Security baseline
 
