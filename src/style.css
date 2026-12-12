@@ -1184,6 +1184,9 @@ html[data-platform="macos"] .toolbar {
   display: flex;
   color: var(--error);
 }
+.banner--permission .banner__icon {
+  color: var(--tertiary);
+}
 
 .banner__text {
   flex: 1;

@@ -61,8 +61,10 @@ export const state = {
   search: "",
   theme: "system",
   resolvedTheme: "light",
-  /** @type {{ kind: "missing" | "error", message: string } | null} */
+  /** @type {{ kind: "missing" | "permission" | "error", message: string, area?: string, actions?: { label: string, primary?: boolean, onClick: () => void }[] } | null} */
   banner: null,
+  /** Directories whose automatic refresh is paused after a permission failure. @type {Set<string>} */
+  blocked: new Set(),
   status: "Starting…",
   /** @type {{ name: string, version: string } | null} */
   app: null,
@@ -104,6 +106,7 @@ export function setRoot(root) {
   state.detailsLoading = false;
   state.search = "";
   state.banner = null;
+  state.blocked = new Set();
   state.nodes.set(root.path, rootNode());
 }
 
@@ -125,6 +128,7 @@ export function clearRoot() {
   state.detailsLoading = false;
   state.search = "";
   state.banner = null;
+  state.blocked = new Set();
 }
 
 /** @returns {NodeDto | null} */
@@ -188,6 +192,125 @@ export function setListingError(dir, error) {
 export function setLoading(dir, loading) {
   if (loading) state.loading.add(dir);
   else state.loading.delete(dir);
+}
+
+const NODE_FIELDS = [
+  "id",
+  "parentId",
+  "name",
+  "path",
+  "kind",
+  "isSymlink",
+  "isPackage",
+  "isHidden",
+  "hasChildren",
+  "childCount",
+  "size",
+  "modifiedAt",
+  "error",
+];
+
+function sameNode(left, right) {
+  return NODE_FIELDS.every((field) => left[field] === right[field]);
+}
+
+/**
+ * Apply a fresh listing to one already-loaded directory without rebuilding the
+ * graph. Unchanged node objects are kept; paths that vanished drop their whole
+ * loaded subtree, expansion, selection, and details.
+ *
+ * @param {string} dir
+ * @param {{ nodes: NodeDto[], total: number, truncated: boolean }} listing
+ * @returns {{ changed: boolean, removed: string[] }} `changed` is true when the
+ *   visible structure or a displayed node fact changed.
+ */
+export function applyListing(dir, listing) {
+  const previous = state.listings.get(dir);
+  const nodes = listing.nodes ?? [];
+  const nextPaths = nodes.map((node) => node.path);
+  const nextSet = new Set(nextPaths);
+  const removed = [];
+
+  for (const path of previous?.paths ?? []) {
+    if (!nextSet.has(path)) {
+      removed.push(path);
+      forgetSubtree(path);
+    }
+  }
+
+  let changed = !previous?.loaded;
+  if (
+    previous?.paths.length !== nextPaths.length ||
+    previous?.paths.some((path, index) => path !== nextPaths[index]) ||
+    previous?.total !== (listing.total ?? nextPaths.length) ||
+    previous?.truncated !== Boolean(listing.truncated)
+  ) {
+    changed = true;
+  }
+
+  for (const node of nodes) {
+    const old = state.nodes.get(node.path);
+    if (!old || !sameNode(old, node)) {
+      state.nodes.set(node.path, node);
+      changed = true;
+    }
+  }
+
+  state.listings.set(dir, {
+    paths: nextPaths,
+    total: listing.total ?? nextPaths.length,
+    truncated: Boolean(listing.truncated),
+    error: null,
+    loaded: true,
+  });
+  state.loading.delete(dir);
+  pruneSelection();
+  return { changed, removed };
+}
+
+/**
+ * Drop one path and every loaded descendant from nodes, listings, view state,
+ * selection, and details. The parent listing is expected to be refreshed
+ * separately; this only removes data.
+ * @param {string | null | undefined} path
+ */
+export function forgetSubtree(path) {
+  if (!path) return;
+
+  for (const key of [...state.nodes.keys()]) {
+    if (key === path || isDescendant(key, path)) state.nodes.delete(key);
+  }
+  for (const key of [...state.listings.keys()]) {
+    if (key === path || isDescendant(key, path)) state.listings.delete(key);
+  }
+  for (const set of [state.expanded, state.folded, state.loading, state.blocked]) {
+    for (const item of [...set]) {
+      if (item === path || isDescendant(item, path)) set.delete(item);
+    }
+  }
+  for (const item of [...state.selection]) {
+    if (item === path || isDescendant(item, path)) state.selection.delete(item);
+  }
+  if (state.selected && (state.selected === path || isDescendant(state.selected, path))) {
+    state.selected = null;
+    state.details = null;
+    state.detailsError = null;
+    state.detailsLoading = false;
+  }
+  if (
+    state.selectionAnchor &&
+    (state.selectionAnchor === path || isDescendant(state.selectionAnchor, path))
+  ) {
+    state.selectionAnchor = null;
+  }
+  if (
+    state.editing &&
+    (state.editing.path === path ||
+      state.editing.dir === path ||
+      isDescendant(state.editing.dir, path))
+  ) {
+    state.editing = null;
+  }
 }
 
 /** @param {string} path */

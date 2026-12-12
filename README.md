@@ -58,6 +58,30 @@ branch-group graph:
 - DOM context menu (right-click / Shift+F10): Open, Reveal, Rename, New Folder, Copy, Move To…,
   Move to Trash, Copy Path, Get Info.
 
+**M2 reactivity and resilience — delivered (T6).** The watcher/focus fallback and the
+error/permission surfaces:
+
+- `notify` watches exactly the open root plus expanded folders, non-recursively. Events are
+  coalesced per directory for 250 ms, then `fs-changed` re-lists only that directory; a burst of
+  writes or a rename produces one patch, never a whole-tree rescan.
+- Window focus / visibility re-lists the root and expanded directories as a fallback, patches
+  nodes in place, and preserves selection, pan, and zoom (`reloadAfter` is never called).
+- Deleting or moving a root shows the Locate/Close banner; Close returns to the welcome screen
+  and Locate reopens the picker.
+- A collapsed or removed subtree drops out of the graph instead of leaving stale rows; external
+  rename/delete inside an expanded folder is reflected by the next listing.
+- Cross-volume moves report their copy → verify → trash step in the progress sheet. A failed copy
+  keeps the source and names the failing path; a failed source-trash removes the verified copy.
+- Every per-item failure keeps the failing path and OS error, with hints for PermissionDenied,
+  NotFound, AlreadyExists, DirectoryNotEmpty, StorageFull, CrossesDevices, read-only volumes, and
+  Windows sharing/lock violations (retried once after 150 ms). A missing `gio` on Linux adds an
+  install hint.
+- macOS TCC: a permission failure inside Desktop, Documents, Downloads, or `/Volumes` shows a
+  one-time Grant Access / Dismiss banner. Automatic focus rescans skip the denied directory until
+  Grant Access + a real focus (or an explicit Retry), so the OS prompt cannot loop.
+- Linux Keep Both and plan conflict checks use case-sensitive names; macOS/Windows keep their
+  case-insensitive rules.
+
 Everything reads and mutates through the Tauri commands listed below. The renderer has no
 filesystem API.
 
@@ -66,8 +90,8 @@ filesystem API.
 - **Tauri 2** desktop shell; the Rust backend owns every OS and filesystem operation.
 - **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm,
   bundler, TypeScript, or React/Vue/Svelte.
-- Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, and `opener`
-  (validated paths only). `tauri-build` is the build dependency.
+- Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, `trash`, `notify`,
+  `uuid`, `chrono`, and `opener` (validated paths only). `tauri-build` is the build dependency.
 - `src-tauri/src/core` stays free of `tauri` imports so scanning and the future agent adapter
   remain testable and portable.
 - `capabilities/default.json` grants only `core:default`; there is no `fs`, `shell`, or `http`
@@ -114,6 +138,9 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `recents` | Most-recent roots, newest first |
 | `current_root` | Root to reopen at launch, or `null` |
 | `list_children(rootId, dir)` *(async)* | One directory's sorted children + entry total |
+| `watch_dirs(rootId, dirs)` *(async)* | Replace the watched expanded-directory set; emits `fs-changed` |
+| `permission_hint(rootId)` | macOS TCC area hint for a root, or `null` |
+| `open_privacy_settings()` *(async)* | Open Files and Folders privacy settings (macOS) |
 | `get_icon(rootId, path)` *(async)* | Real OS icon as a data URL |
 | `node_details(rootId, path)` *(async)* | Permissions, symlink target, size, modified time |
 | `reveal(rootId, path)` *(async)* | Reveal the link itself in Finder/Explorer |
@@ -139,6 +166,13 @@ proves containment for inspector/reveal. `open_path` uses `resolve_existing`, wh
 and rejects targets outside the root. External drop sources are validated by canonical parent +
 un-followed leaf (they are outside the root) and are only ever accepted through `dropId` indices
 the window recorded from the OS.
+
+Watcher rules: `watch_dirs` always includes the canonical root, skips symlinks and vanished
+directories, dedupes, and caps the set at 512. Notify callbacks only touch an in-memory pending
+map; a ticker settles each directory for 250 ms and emits `{rootId, dir, removed}`. `removed` is
+computed from `dir.is_dir()` at emit time. `close_root` drops that root's watcher and pending
+events. Renderer refresh is one `list_children` per changed directory; focus is a fallback for
+missed events.
 
 Snapshots read each directory once: a folder's `childCount` is derived from the children already
 collected, and a folder at the snapshot depth limit reports an unknown count (`null`) instead of
@@ -176,6 +210,9 @@ src-tauri/
       path_safety.rs      root containment, resolve_leaf, recorded external leaves
       inspect.rs          permissions, symlink target, size, modified time
       icons.rs            real OS icons + PNG cache
+      watch.rs            per-directory notify watcher, 250 ms debounce, fs-changed
+      errors.rs           path + OS error mapping and hints
+      permissions.rs      macOS TCC area classifier and Settings pane
       plan.rs             operation model, validation, conflicts, import planning
       apply.rs            revalidate, execute, progress, undo tokens, cross-volume transfers
       undo.rs             reverse completed steps newest-first
@@ -228,6 +265,32 @@ case-only rename target, and a file outside the root for the Finder drop.
     must land under the pointer on a Retina display (DPR 2), and Option must be read while Finder
     still owns the keyboard.
 
+### M2 reactivity/resilience QA (T6)
+
+Create a fixture under `$TMPDIR/foldgraph-t6` with nested folders and a file. Keep the app window
+visible next to Finder and watch the terminal log for one `list_children` per changed directory.
+
+1. Expand a folder, then `touch`/rename/delete a file inside it from Finder (or Terminal). The row
+   appears/disappears within ~250 ms; no other group re-lists and the graph does not reload.
+2. Change a file in a collapsed folder: nothing refreshes until the folder is expanded or the
+   window regains focus; focus then patches it in place with selection, pan, and zoom intact.
+3. Delete the root in Finder. The Locate/Close banner appears; Close returns to the welcome screen
+   and Locate opens the picker. Reopen a root and confirm no crash.
+4. `chmod 000` an expanded subfolder, retry it, and confirm the group note shows the path and the
+   OS error; restore permissions and use the note's Retry button.
+5. Move a folder/file across volumes when a second volume is available (DMG or USB). The progress
+   row says it copies, verifies, then trashes the source; unplug/eject mid-copy and confirm the
+   source survives with the failing path in the row. Without a second volume, rely on
+   `cargo test --test apply_test` and `--test errors_test`.
+6. Open `~/Desktop` or `~/Documents` with Files-and-Folders access denied. The Grant Access
+   banner appears once; focus does not re-list the denied folder. Grant Access opens Settings,
+   click back into FoldGraph, and confirm one retry (no prompt loop); Dismiss stops automatic
+   retries.
+7. On Linux, trash an item without `gio` installed and confirm the toast names `gio`; Keep Both a
+   file whose name differs only by case (`Report.txt` beside `report.txt`) and confirm both names
+   are accepted. On Windows, open a file in another program, rename it, and confirm one retry
+   after 150 ms then a readable lock error.
+
 ### Renderer acceptance harness (dev only)
 
 The M2 renderer flows can be replayed in Chromium without a build. The script serves the real
@@ -243,6 +306,12 @@ Finder drop coordinates: external payloads are CSS pixels, so a renderer that di
 `devicePixelRatio` would miss the target. It also feeds the native `copy` flag, checks the
 no-sheet warning toast, the five-item one-plan/one-undo path, the descendant rejection, and the
 Keep Both default.
+
+The T6 scenarios fake external mutations and window focus: an `fs-changed` event re-lists exactly
+one directory and patches the row; focus re-lists root + expanded folders without losing the
+selection or the pan/zoom transform; a denied folder shows one Grant Access banner, is skipped by
+focus until Grant Access + focus, and then retries; a missing root shows Locate/Close and Close
+returns to the welcome state.
 
 ## Security baseline
 

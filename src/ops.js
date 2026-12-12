@@ -66,7 +66,9 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
 
   /**
    * The first free name in `destination`'s folder, also unique among names
-   * already reserved by this batch.
+   * already reserved by this batch. Linux volumes are case-sensitive; macOS
+   * and Windows reserve case-insensitively so Keep Both never suggests a name
+   * that would collide on those volumes.
    * @param {string} destination
    * @param {Map<string, Set<string>>} usedByDir
    */
@@ -74,6 +76,8 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
     const dir = parentPath(destination);
     const name = baseName(destination);
     if (!dir) throw new Error(`cannot resolve the destination folder of ${destination}`);
+    const caseSensitive = ui.platformKey() === "linux";
+    const key = (value) => (caseSensitive ? value : value.toLowerCase());
     let used = usedByDir.get(dir);
     if (!used) {
       used = new Set();
@@ -84,14 +88,14 @@ export function createOperations({ invoke, getRootId, refreshAfter }) {
       dir,
       name,
     });
-    for (let guard = 0; guard < 64 && used.has(candidate.toLowerCase()); guard += 1) {
+    for (let guard = 0; guard < 64 && used.has(key(candidate)); guard += 1) {
       candidate = await invoke("next_available_name", {
         rootId: rootId(),
         dir,
         name: candidate,
       });
     }
-    used.add(candidate.toLowerCase());
+    used.add(key(candidate));
     return candidate;
   }
 
